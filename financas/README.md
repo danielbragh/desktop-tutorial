@@ -75,11 +75,53 @@ mudam, o que permite o cache de prompt da API baratear as perguntas seguintes.
 
 ## Onde ficam os dados
 
-Lançamentos, dívidas e a conversa ficam no **armazenamento do navegador**
-(`localStorage`) do aparelho. Não há conta nem banco de dados nesta versão:
+O app tem dois modos, escolhidos pelo servidor:
 
-- outro aparelho não vê os dados (use **Backup** e **Restaurar backup**);
-- limpar os dados do navegador apaga tudo, então faça backup de vez em quando.
+| Modo | Quando | Onde ficam os lançamentos e dívidas |
+|---|---|---|
+| **Com conta** | `DATABASE_URL` definida | Banco **PostgreSQL**, na conta (e-mail e senha) de cada pessoa. Aparecem em qualquer aparelho em que ela entrar. |
+| **Sem conta** | sem `DATABASE_URL` | Só no navegador do aparelho (`localStorage`). Para levar a outro aparelho, use backup e restauração. |
+
+A conversa com o assistente fica sempre no navegador. No modo com conta, ela é
+apagada do aparelho ao sair da conta.
+
+Se o navegador tinha dados do modo sem conta, eles são oferecidos para envio à
+conta no primeiro login (só quando a conta ainda está vazia).
+
+### O banco de dados
+
+Projeto **`financas`** no Neon (PostgreSQL 17, região EUA Leste), banco
+`financas`, criado vazio, já com as tabelas. O esquema está em
+[`banco/esquema.sql`](banco/esquema.sql) e o servidor o aplica sozinho ao
+iniciar (`CREATE … IF NOT EXISTS`: não apaga nada).
+
+| Tabela | O que guarda |
+|---|---|
+| `usuarios` | nome, e-mail (minúsculo, único), hash da senha, tentativas de login erradas e bloqueio |
+| `sessoes` | logins ativos: só o SHA-256 do token (o token em si fica apenas no cookie), validade de 30 dias |
+| `lancamentos` | tipo, valor em centavos, data, categoria, descrição, fixo |
+| `dividas` | nome, saldo em centavos, juros ao mês (%), parcela em centavos |
+
+Toda linha de `lancamentos`, `dividas` e `sessoes` tem `usuario_id`. Excluir a
+conta apaga tudo dela junto (`ON DELETE CASCADE`). O banco também recusa valores
+fora das regras (valor ≤ 0, juros acima de 50%, descrição com mais de 120
+caracteres, data inválida…), além da validação do servidor e da tela.
+
+Limite do projeto no plano gratuito do Neon: 1 GB de banco. Um lançamento ocupa cerca
+de 200 bytes, o que dá para milhões de lançamentos.
+
+### Segurança das contas
+
+| Item | Como funciona |
+|---|---|
+| Senha | Mínimo de 10 caracteres, com maiúscula, minúscula e número. Guardada com **scrypt** (N=2¹⁵, r=8, p=3, uma das configurações recomendadas pela OWASP), nunca em texto. |
+| Força bruta | 10 tentativas de login/cadastro por IP a cada 15 min; 5 senhas erradas seguidas bloqueiam a conta por 15 min. |
+| Sessão | Cookie `HttpOnly`, `SameSite=Lax`, `Secure` em produção, válido por 30 dias. "Sair" apaga a sessão no banco. |
+| Isolamento | Toda consulta filtra pelo usuário da sessão. Os testes confirmam que uma conta não lê, edita nem apaga registros de outra. |
+| CSRF | Toda requisição que altera dados exige o cabeçalho `X-Financas` e recusa `Origin` de outro site. |
+| Cadastro | Com `CODIGO_ACESSO` definido, criar conta exige esse código de convite. Assim, estranhos não criam contas e não gastam a sua cota da API. |
+| Assistente | No modo com conta, só quem está logado usa o assistente (20 perguntas a cada 10 min por conta). |
+| SQL | 100% das consultas são parametrizadas. |
 
 ## Rodar no computador
 
@@ -88,7 +130,19 @@ Pré-requisito: Node.js 18+.
 ```bash
 cd financas
 npm install
+```
+
+Sem banco (dados só no navegador):
+
+```bash
 ANTHROPIC_API_KEY=sua-chave npm start
+```
+
+Com banco (contas), usando a string de conexão do Neon (veja abaixo) ou um
+PostgreSQL local:
+
+```bash
+DATABASE_URL='postgresql://...' DB_SSL=true ANTHROPIC_API_KEY=sua-chave npm start
 ```
 
 Abra http://localhost:3100. Sem `ANTHROPIC_API_KEY` o app funciona, só o
@@ -98,6 +152,14 @@ Testes (não chamam a API de verdade):
 
 ```bash
 npm test
+```
+
+Os testes de banco (cadastro, login, isolamento entre contas, bloqueio,
+CSRF, exclusão em cascata) só rodam com um PostgreSQL **descartável**, porque
+apagam as tabelas:
+
+```bash
+TESTE_DATABASE_URL='postgres://usuario@localhost:5432/financas_teste' npm test
 ```
 
 ## Publicar
@@ -111,18 +173,26 @@ Fly.io. No Render: **New + → Web Service**, escolha este repositório e use:
 | Root Directory | `financas` |
 | Build Command | `npm install` |
 | Start Command | `npm start` |
-| Variáveis | `NODE_ENV=production`, `ANTHROPIC_API_KEY`, `CODIGO_ACESSO`, `TRUST_PROXY=true` |
+| Variáveis | `NODE_ENV=production`, `DATABASE_URL`, `DB_SSL=true`, `ANTHROPIC_API_KEY`, `CODIGO_ACESSO`, `TRUST_PROXY=true` |
 
-`CODIGO_ACESSO` é uma senha (8+ caracteres) que o app pede antes de usar o
-assistente. Em produção o servidor **não sobe sem ela**, para que ninguém que
-descubra o endereço gaste a sua cota da API. Além disso, cada endereço IP pode
-fazer no máximo 20 perguntas a cada 10 minutos.
+**`DATABASE_URL`**: no Neon, abra o projeto **financas**, clique em
+**Connect**, escolha o banco `financas` e o papel `financas_app`, e copie a
+string de conexão (começa com `postgresql://financas_app:...`). Ela contém a
+senha do banco: coloque-a **só** na tela de variáveis do Render, nunca em
+arquivo do repositório.
+
+**`CODIGO_ACESSO`** (8+ caracteres): com banco, é o código de convite pedido
+para criar conta; sem banco, é a senha pedida antes de usar o assistente. Em
+produção o servidor **não sobe sem ele**.
 
 ## Arquivos
 
 ```
 financas/
-├── servidor.js          servidor HTTP: arquivos do site + /api/agente
+├── servidor.js          servidor HTTP: site, contas, dados e /api/agente
+├── banco/esquema.sql    tabelas do PostgreSQL
+├── lib/banco.js         consultas ao banco (sempre filtradas por usuário)
+├── lib/contas.js        senhas (scrypt), sessões e cookies
 ├── lib/agente.js        instruções do assistente e chamada ao Claude
 ├── site/
 │   ├── index.html

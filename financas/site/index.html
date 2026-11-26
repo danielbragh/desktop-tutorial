@@ -12,6 +12,33 @@
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
+  <section id="tela-conta" class="tela-conta" hidden>
+    <div class="cartao">
+      <div class="marca centro-flex"><img src="assets/icone.svg" alt="" width="36" height="36"><span>Finanças</span></div>
+      <p class="ajuda centro" id="conta-aviso">Seus lançamentos ficam guardados na sua conta e aparecem em qualquer aparelho.</p>
+      <form id="form-entrar" class="form-conta">
+        <h2>Entrar</h2>
+        <label>E-mail<input type="email" name="email" autocomplete="username" required></label>
+        <label>Senha<input type="password" name="senha" autocomplete="current-password" required></label>
+        <p class="erro" role="alert"></p>
+        <button class="botao primario largo">Entrar</button>
+        <p class="ajuda centro">Não tem conta? <button type="button" class="link" data-ir="cadastro">Criar conta</button></p>
+      </form>
+      <form id="form-cadastro" class="form-conta" hidden>
+        <h2>Criar conta</h2>
+        <label>Nome<input name="nome" autocomplete="name" maxlength="80" required></label>
+        <label>E-mail<input type="email" name="email" autocomplete="username" required></label>
+        <label>Senha<input type="password" name="senha" autocomplete="new-password" minlength="10" required>
+          <small>Pelo menos 10 caracteres, com maiúscula, minúscula e número.</small></label>
+        <label id="campo-convite" hidden>Código de convite<input name="codigo" autocomplete="off">
+          <small>Peça a quem administra o app.</small></label>
+        <p class="erro" role="alert"></p>
+        <button class="botao primario largo">Criar conta</button>
+        <p class="ajuda centro">Já tem conta? <button type="button" class="link" data-ir="entrar">Entrar</button></p>
+      </form>
+    </div>
+  </section>
+
   <header class="topo">
     <div class="marca"><img src="assets/icone.svg" alt="" width="28" height="28"><span>Finanças</span></div>
     <div class="seletor-mes" aria-label="Mês">
@@ -100,7 +127,7 @@
       <div class="cabecalho-chat">
         <details class="enviado">
           <summary>O que é enviado ao assistente</summary>
-          <p class="ajuda">Só um resumo: totais dos últimos meses, gastos por categoria, as 15 maiores saídas do mês, suas dívidas e os alertas. Seus dados ficam guardados neste aparelho; o resumo abaixo vai para o serviço de IA (Claude, da Anthropic) apenas quando você faz uma pergunta.</p>
+          <p class="ajuda">Só um resumo: totais dos últimos meses, gastos por categoria, as 15 maiores saídas do mês, suas dívidas e os alertas. Seus lançamentos ficam guardados no app; o resumo abaixo vai para o serviço de IA (Claude, da Anthropic) apenas quando você faz uma pergunta.</p>
           <pre id="contexto-enviado"></pre>
         </details>
         <button type="button" class="botao" id="nova-conversa">Nova conversa</button>
@@ -121,9 +148,17 @@
 
     <!-- DADOS -->
     <section id="aba-dados" class="aba" hidden>
+      <div class="cartao" id="cartao-conta" hidden>
+        <h2>Sua conta</h2>
+        <p id="conta-info"></p>
+        <div class="grade-botoes">
+          <button type="button" class="botao" id="sair">Sair</button>
+          <button type="button" class="botao perigo" id="excluir-conta">Excluir conta</button>
+        </div>
+      </div>
       <div class="cartao">
         <h2>Seus dados</h2>
-        <p class="ajuda">Os lançamentos e dívidas ficam salvos <strong>só neste navegador</strong>. Faça um backup de vez em quando e use-o para levar os dados para outro aparelho.</p>
+        <p class="ajuda" id="onde-ficam"></p>
         <div class="grade-botoes">
           <button type="button" class="botao" id="exportar-json">⬇ Backup (.json)</button>
           <label class="botao">⬆ Restaurar backup<input type="file" id="importar-json" accept="application/json,.json" hidden></label>
@@ -137,7 +172,7 @@
       </div>
       <div class="cartao">
         <h2>Apagar</h2>
-        <button type="button" class="botao perigo" id="apagar-tudo">Apagar todos os dados</button>
+        <button type="button" class="botao perigo" id="apagar-tudo">Apagar todos os lançamentos e dívidas</button>
       </div>
       <p class="ajuda centro">O assistente dá orientação educativa e pode errar. Confira os números antes de decidir.</p>
     </section>

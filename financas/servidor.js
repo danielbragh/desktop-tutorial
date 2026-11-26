@@ -1,16 +1,19 @@
-// Servidor do app Finanças: entrega os arquivos de site/ e atende
-// POST /api/agente, que conversa com o Claude usando a chave do servidor.
+// Servidor do app Finanças: entrega os arquivos de site/, guarda os dados no
+// PostgreSQL (contas com e-mail e senha) e atende POST /api/agente, que
+// conversa com o Claude usando a chave do servidor.
 //
-//   ANTHROPIC_API_KEY=... npm start        (http://localhost:3100)
+//   DATABASE_URL=postgres://... ANTHROPIC_API_KEY=... npm start   (http://localhost:3100)
 //
 // Variáveis de ambiente:
-//   ANTHROPIC_API_KEY  chave da API da Anthropic (obrigatória para o assistente)
-//   CODIGO_ACESSO      senha que o app pede antes de usar o assistente;
-//                      obrigatória com NODE_ENV=production (evita que qualquer
-//                      pessoa com o endereço gaste a sua cota da API)
+//   DATABASE_URL       PostgreSQL. Sem ela o app funciona como antes: dados só
+//                      no navegador, sem contas.
+//   DB_SSL=true        conexão com TLS (Neon, Render, RDS…)
+//   ANTHROPIC_API_KEY  chave da API da Anthropic (para o assistente)
+//   CODIGO_ACESSO      com banco: código de convite pedido ao criar conta;
+//                      sem banco: senha pedida antes de usar o assistente.
+//                      Obrigatório com NODE_ENV=production.
 //   PORT               porta HTTP (padrão 3100)
-//   TRUST_PROXY=true   quando roda atrás de proxy (Render, Railway…), para o
-//                      limite de pedidos usar o IP real do visitante
+//   TRUST_PROXY=true   atrás de proxy (Render, Railway…): usa o IP real
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, sep } from 'node:path';
@@ -18,6 +21,20 @@ import { fileURLToPath } from 'node:url';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { PedidoInvalido, responder, validarPedido } from './lib/agente.js';
+import { aplicarEsquema, criarBanco, criarPool, ehUuid } from './lib/banco.js';
+import {
+  cookieApagado,
+  cookieSessao,
+  hashParaComparacaoFalsa,
+  hashSenha,
+  hashToken,
+  lerCookie,
+  normalizarEmail,
+  novoToken,
+  validarSenha,
+  verificarSenha,
+} from './lib/contas.js';
+import { validarDivida, validarLancamento } from './site/js/financas.js';
 
 const RAIZ = fileURLToPath(new URL('./site/', import.meta.url));
 const TIPOS = {
@@ -38,6 +55,16 @@ const CABECALHOS = {
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 const LIMITE_CORPO = 64 * 1024;
+const LIMITE_CORPO_BACKUP = 8 * 1024 * 1024;
+const MAX_LANCAMENTOS = 20000;
+const MAX_DIVIDAS = 200;
+
+class ErroHttp extends Error {
+  constructor(status, mensagem) {
+    super(mensagem);
+    this.status = status;
+  }
+}
 
 function igualSeguro(a, b) {
   const ha = createHash('sha256').update(String(a)).digest();
@@ -45,58 +72,216 @@ function igualSeguro(a, b) {
   return timingSafeEqual(ha, hb);
 }
 
-// Limite simples em memória: N pedidos ao assistente por IP a cada janela.
+// Limite simples em memória: N pedidos por chave (IP ou usuário) por janela.
 export function criarLimitador({ maximo = 20, janelaMs = 10 * 60 * 1000 } = {}) {
   const acessos = new Map();
-  return (ip, agora = Date.now()) => {
-    const lista = (acessos.get(ip) || []).filter((t) => agora - t < janelaMs);
+  return (chave, agora = Date.now()) => {
+    const lista = (acessos.get(chave) || []).filter((t) => agora - t < janelaMs);
     if (lista.length >= maximo) {
-      acessos.set(ip, lista);
+      acessos.set(chave, lista);
       return false;
     }
     lista.push(agora);
-    acessos.set(ip, lista);
+    acessos.set(chave, lista);
     if (acessos.size > 5000) acessos.clear();
     return true;
   };
 }
 
-async function lerJSON(req) {
+async function lerJSON(req, limite = LIMITE_CORPO) {
   const partes = [];
   let tamanho = 0;
   for await (const p of req) {
     tamanho += p.length;
-    if (tamanho > LIMITE_CORPO) throw new PedidoInvalido('Pedido grande demais.');
+    if (tamanho > limite) throw new PedidoInvalido('Pedido grande demais.');
     partes.push(p);
   }
   try {
-    return JSON.parse(Buffer.concat(partes).toString('utf8'));
+    return JSON.parse(Buffer.concat(partes).toString('utf8') || '{}');
   } catch {
     throw new PedidoInvalido('JSON inválido.');
   }
 }
 
-function enviarJSON(res, status, objeto) {
-  res.writeHead(status, { ...CABECALHOS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+function enviarJSON(res, status, objeto, extras = {}) {
+  res.writeHead(status, { ...CABECALHOS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extras });
   res.end(JSON.stringify(objeto));
 }
 
-export function criarServidor({ cliente, codigoAcesso = '', trustProxy = false, limitador = criarLimitador() } = {}) {
-  async function rotaAgente(req, res) {
-    if (!cliente) return enviarJSON(res, 503, { erro: 'O assistente não está configurado neste servidor (falta ANTHROPIC_API_KEY).' });
-    if (codigoAcesso && !igualSeguro(req.headers['x-codigo-acesso'] || '', codigoAcesso)) {
-      return enviarJSON(res, 401, { erro: 'Código de acesso incorreto.' });
-    }
-    const ip = (trustProxy && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
-    if (!limitador(ip)) return enviarJSON(res, 429, { erro: 'Muitas perguntas em pouco tempo. Espere alguns minutos.' });
+// Só os campos conhecidos, já validados com as mesmas regras do app.
+function lancamentoDoCorpo(x) {
+  const l = {
+    tipo: x?.tipo,
+    valor: x?.valor,
+    data: x?.data,
+    categoria: x?.categoria,
+    descricao: typeof x?.descricao === 'string' ? x.descricao.trim() : '',
+    fixo: x?.fixo === true,
+  };
+  const erros = validarLancamento(l);
+  if (!erros.length && (l.valor > 100000000000 || Number.isNaN(Date.parse(l.data)))) erros.push('Valor ou data fora do permitido.');
+  if (erros.length) throw new PedidoInvalido(erros.join(' '));
+  return l;
+}
 
-    let pedido;
-    try {
-      pedido = validarPedido(await lerJSON(req));
-    } catch (e) {
-      if (e instanceof PedidoInvalido) return enviarJSON(res, 400, { erro: e.message });
-      throw e;
+function dividaDoCorpo(x) {
+  const d = {
+    nome: typeof x?.nome === 'string' ? x.nome.trim().slice(0, 60) : '',
+    saldo: x?.saldo,
+    jurosMes: typeof x?.jurosMes === 'number' ? Math.round(x.jurosMes * 100) / 100 : NaN,
+    parcela: x?.parcela,
+  };
+  const erros = validarDivida(d);
+  if (!erros.length && (d.saldo > 100000000000 || d.parcela > 100000000000)) erros.push('Valor fora do permitido.');
+  if (erros.length) throw new PedidoInvalido(erros.join(' '));
+  return d;
+}
+
+export function criarServidor({
+  cliente,
+  banco = null,
+  codigoAcesso = '',
+  trustProxy = false,
+  cookieSeguro = false,
+  limitador = criarLimitador(),
+  limitadorLogin = criarLimitador({ maximo: 10, janelaMs: 15 * 60 * 1000 }),
+} = {}) {
+  const ipDe = (req) => (trustProxy && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
+
+  async function usuarioDe(req) {
+    if (!banco) return null;
+    const token = lerCookie(req);
+    if (!token || token.length > 100) return null;
+    return banco.usuarioDaSessao(hashToken(token));
+  }
+
+  async function exigirUsuario(req) {
+    const u = await usuarioDe(req);
+    if (!u) throw new ErroHttp(401, 'Entre na sua conta para continuar.');
+    return u;
+  }
+
+  async function abrirSessao(res, usuario, status = 200) {
+    const token = novoToken();
+    await banco.criarSessao(usuario.id, hashToken(token));
+    enviarJSON(res, status, { usuario }, { 'Set-Cookie': cookieSessao(token, { seguro: cookieSeguro }) });
+  }
+
+  // ---------- Conta ----------
+
+  async function cadastro(req, res) {
+    if (!limitadorLogin(`login:${ipDe(req)}`)) throw new ErroHttp(429, 'Muitas tentativas. Espere alguns minutos.');
+    const c = await lerJSON(req);
+    if (codigoAcesso && !igualSeguro(c.codigo || '', codigoAcesso)) throw new ErroHttp(403, 'Código de convite incorreto.');
+    const nome = String(c.nome || '').trim().slice(0, 80);
+    const email = normalizarEmail(c.email);
+    if (!nome) throw new PedidoInvalido('Informe seu nome.');
+    if (!email) throw new PedidoInvalido('E-mail inválido.');
+    const erroSenha = validarSenha(c.senha);
+    if (erroSenha) throw new PedidoInvalido(erroSenha);
+    const usuario = await banco.criarUsuario({ nome, email, senhaHash: await hashSenha(c.senha) });
+    if (!usuario) throw new ErroHttp(409, 'Já existe uma conta com este e-mail. Use "Entrar".');
+    await abrirSessao(res, usuario, 201);
+  }
+
+  async function entrar(req, res) {
+    if (!limitadorLogin(`login:${ipDe(req)}`)) throw new ErroHttp(429, 'Muitas tentativas. Espere alguns minutos.');
+    const c = await lerJSON(req);
+    const email = normalizarEmail(c.email);
+    const senha = typeof c.senha === 'string' ? c.senha : '';
+    const registro = email ? await banco.buscarParaLogin(email) : null;
+    if (registro?.bloqueado_ate && new Date(registro.bloqueado_ate) > new Date()) {
+      throw new ErroHttp(423, 'Conta bloqueada por excesso de tentativas. Tente de novo em 15 minutos.');
     }
+    const ok = await verificarSenha(senha, registro ? registro.senha_hash : await hashParaComparacaoFalsa());
+    if (!registro || !ok) {
+      if (registro) await banco.registrarFalha(registro.id);
+      throw new ErroHttp(401, 'E-mail ou senha incorretos.');
+    }
+    await banco.zerarFalhas(registro.id);
+    await abrirSessao(res, { id: registro.id, nome: registro.nome, email: registro.email });
+  }
+
+  async function sair(req, res) {
+    const token = lerCookie(req);
+    if (token) await banco.excluirSessao(hashToken(token));
+    enviarJSON(res, 200, { ok: true }, { 'Set-Cookie': cookieApagado({ seguro: cookieSeguro }) });
+  }
+
+  async function excluirConta(req, res) {
+    const u = await exigirUsuario(req);
+    const c = await lerJSON(req);
+    const hash = await banco.buscarSenhaHash(u.id);
+    if (!hash || !(await verificarSenha(typeof c.senha === 'string' ? c.senha : '', hash))) throw new ErroHttp(403, 'Senha incorreta.');
+    await banco.excluirUsuario(u.id); // apaga sessões, lançamentos e dívidas junto (CASCADE)
+    enviarJSON(res, 200, { ok: true }, { 'Set-Cookie': cookieApagado({ seguro: cookieSeguro }) });
+  }
+
+  // ---------- Dados ----------
+
+  async function rotaDados(req, res, partes) {
+    const u = await exigirUsuario(req);
+    const [recurso, id] = partes;
+    if (id !== undefined && !ehUuid(id)) throw new ErroHttp(404, 'Registro não encontrado.');
+
+    if (recurso === 'dados') {
+      if (req.method === 'GET') return enviarJSON(res, 200, await banco.listarDados(u.id));
+      if (req.method === 'PUT') {
+        const c = await lerJSON(req, LIMITE_CORPO_BACKUP);
+        if (!Array.isArray(c.lancamentos) || !Array.isArray(c.dividas)) throw new PedidoInvalido('Envie lancamentos e dividas.');
+        if (c.lancamentos.length > MAX_LANCAMENTOS || c.dividas.length > MAX_DIVIDAS) throw new PedidoInvalido('Dados demais para uma conta.');
+        const novos = { lancamentos: c.lancamentos.map(lancamentoDoCorpo), dividas: c.dividas.map(dividaDoCorpo) };
+        return enviarJSON(res, 200, await banco.substituirTudo(u.id, novos));
+      }
+    }
+    if (recurso === 'lancamentos') {
+      if (req.method === 'POST' && id === undefined) {
+        const c = await lerJSON(req, 1024 * 1024);
+        const lista = Array.isArray(c.lancamentos) ? c.lancamentos : [c];
+        if (!lista.length || lista.length > 500) throw new PedidoInvalido('Envie de 1 a 500 lançamentos.');
+        return enviarJSON(res, 201, { lancamentos: await banco.criarLancamentos(u.id, lista.map(lancamentoDoCorpo)) });
+      }
+      if (req.method === 'PUT' && id) {
+        const l = await banco.atualizarLancamento(u.id, id, lancamentoDoCorpo(await lerJSON(req)));
+        if (!l) throw new ErroHttp(404, 'Lançamento não encontrado.');
+        return enviarJSON(res, 200, { lancamento: l });
+      }
+      if (req.method === 'DELETE' && id) {
+        if (!(await banco.excluirLancamento(u.id, id))) throw new ErroHttp(404, 'Lançamento não encontrado.');
+        return enviarJSON(res, 200, { ok: true });
+      }
+    }
+    if (recurso === 'dividas') {
+      if (req.method === 'POST' && id === undefined) {
+        return enviarJSON(res, 201, { divida: await banco.criarDivida(u.id, dividaDoCorpo(await lerJSON(req))) });
+      }
+      if (req.method === 'PUT' && id) {
+        const d = await banco.atualizarDivida(u.id, id, dividaDoCorpo(await lerJSON(req)));
+        if (!d) throw new ErroHttp(404, 'Dívida não encontrada.');
+        return enviarJSON(res, 200, { divida: d });
+      }
+      if (req.method === 'DELETE' && id) {
+        if (!(await banco.excluirDivida(u.id, id))) throw new ErroHttp(404, 'Dívida não encontrada.');
+        return enviarJSON(res, 200, { ok: true });
+      }
+    }
+    throw new ErroHttp(405, 'Operação não permitida.');
+  }
+
+  // ---------- Assistente ----------
+
+  async function rotaAgente(req, res) {
+    if (!cliente) throw new ErroHttp(503, 'O assistente não está configurado neste servidor (falta ANTHROPIC_API_KEY).');
+    let chave;
+    if (banco) {
+      // Com banco, quem protege o assistente é o login (e o convite no cadastro).
+      chave = `u:${(await exigirUsuario(req)).id}`;
+    } else {
+      if (codigoAcesso && !igualSeguro(req.headers['x-codigo-acesso'] || '', codigoAcesso)) throw new ErroHttp(401, 'Código de acesso incorreto.');
+      chave = `ip:${ipDe(req)}`;
+    }
+    if (!limitador(chave)) throw new ErroHttp(429, 'Muitas perguntas em pouco tempo. Espere alguns minutos.');
+    const pedido = validarPedido(await lerJSON(req));
 
     res.writeHead(200, { ...CABECALHOS, 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
     let fechou = false;
@@ -107,6 +292,8 @@ export function criarServidor({ cliente, codigoAcesso = '', trustProxy = false, 
     }
     res.end();
   }
+
+  // ---------- Arquivos ----------
 
   async function arquivo(req, res) {
     const url = new URL(req.url, 'http://localhost');
@@ -128,22 +315,56 @@ export function criarServidor({ cliente, codigoAcesso = '', trustProxy = false, 
     }
   }
 
+  // Proteção contra CSRF: toda requisição que altera algo precisa do
+  // cabeçalho X-Financas (um site de fora não consegue enviá-lo sem CORS,
+  // que este servidor não libera) e, se vier Origin, ele tem de ser o nosso.
+  function checarOrigem(req) {
+    if (req.method === 'GET' || req.method === 'HEAD') return;
+    if (req.headers['x-financas'] !== '1') throw new ErroHttp(403, 'Requisição recusada.');
+    const origem = req.headers.origin;
+    if (origem && origem !== 'null') {
+      let host;
+      try {
+        host = new URL(origem).host;
+      } catch {
+        throw new ErroHttp(403, 'Requisição recusada.');
+      }
+      if (host !== req.headers.host) throw new ErroHttp(403, 'Requisição recusada.');
+    }
+  }
+
   return createServer(async (req, res) => {
     try {
       const { pathname } = new URL(req.url, 'http://localhost');
-      if (pathname === '/api/status' && req.method === 'GET') {
-        return enviarJSON(res, 200, { assistente: !!cliente, exigeCodigo: !!codigoAcesso });
+      if (!pathname.startsWith('/api/')) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') throw new ErroHttp(405, 'Método não permitido.');
+        return await arquivo(req, res);
       }
-      if (pathname === '/api/agente') {
-        if (req.method !== 'POST') return enviarJSON(res, 405, { erro: 'Use POST.' });
-        return await rotaAgente(req, res);
+      checarOrigem(req);
+      const partes = pathname.slice(5).split('/').filter(Boolean);
+      const rota = `${req.method} /${partes.join('/')}`;
+
+      if (rota === 'GET /status') {
+        return enviarJSON(res, 200, { assistente: !!cliente, banco: !!banco, exigeCodigo: !!codigoAcesso });
       }
-      if (req.method !== 'GET' && req.method !== 'HEAD') return enviarJSON(res, 405, { erro: 'Método não permitido.' });
-      return await arquivo(req, res);
+      if (rota === 'POST /agente') return await rotaAgente(req, res);
+      if (partes[0] === 'agente') throw new ErroHttp(405, 'Use POST.');
+
+      if (!banco) throw new ErroHttp(404, 'Este servidor não tem banco de dados configurado.');
+      if (rota === 'GET /conta') return enviarJSON(res, 200, { usuario: await usuarioDe(req) });
+      if (rota === 'POST /conta/cadastro') return await cadastro(req, res);
+      if (rota === 'POST /conta/entrar') return await entrar(req, res);
+      if (rota === 'POST /conta/sair') return await sair(req, res);
+      if (rota === 'POST /conta/excluir') return await excluirConta(req, res);
+      if (['dados', 'lancamentos', 'dividas'].includes(partes[0]) && partes.length <= 2) return await rotaDados(req, res, partes);
+      throw new ErroHttp(404, 'Rota não encontrada.');
     } catch (e) {
+      if (res.headersSent) return res.end();
+      if (e instanceof ErroHttp) return enviarJSON(res, e.status, { erro: e.message });
+      if (e instanceof PedidoInvalido) return enviarJSON(res, 400, { erro: e.message });
+      if (e?.code === '23514' || e?.code === '22008' || e?.code === '22P02') return enviarJSON(res, 400, { erro: 'Dados fora do formato permitido.' });
       console.error(e);
-      if (!res.headersSent) enviarJSON(res, 500, { erro: 'Erro interno.' });
-      else res.end();
+      enviarJSON(res, 500, { erro: 'Erro interno.' });
     }
   });
 }
@@ -153,7 +374,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv
   const producao = process.env.NODE_ENV === 'production';
   const codigoAcesso = process.env.CODIGO_ACESSO || '';
   if (producao && codigoAcesso.length < 8) {
-    console.error('Defina CODIGO_ACESSO (8+ caracteres) antes de publicar: sem ele qualquer pessoa usaria a sua chave da API.');
+    console.error('Defina CODIGO_ACESSO (8+ caracteres) antes de publicar: sem ele qualquer pessoa criaria conta e usaria a sua chave da API.');
     process.exit(1);
   }
   let cliente = null;
@@ -162,8 +383,21 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv
   } else {
     console.warn('Aviso: ANTHROPIC_API_KEY não definida. O app funciona, mas o assistente de IA fica desligado.');
   }
+  let banco = null;
+  if (process.env.DATABASE_URL) {
+    const pool = criarPool(process.env.DATABASE_URL, { ssl: process.env.DB_SSL === 'true' });
+    try {
+      await aplicarEsquema(pool);
+    } catch (e) {
+      console.error('Falha ao conectar no banco de dados:', e.message);
+      process.exit(1);
+    }
+    banco = criarBanco(pool);
+  } else {
+    console.warn('Aviso: DATABASE_URL não definida. Os dados ficam só no navegador de cada aparelho.');
+  }
   const porta = Number(process.env.PORT) || 3100;
-  criarServidor({ cliente, codigoAcesso, trustProxy: process.env.TRUST_PROXY === 'true' }).listen(porta, () => {
-    console.log(`Finanças rodando em http://localhost:${porta}`);
+  criarServidor({ cliente, banco, codigoAcesso, trustProxy: process.env.TRUST_PROXY === 'true', cookieSeguro: producao }).listen(porta, () => {
+    console.log(`Finanças rodando em http://localhost:${porta}${banco ? ' (com banco de dados)' : ''}`);
   });
 }

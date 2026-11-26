@@ -15,7 +15,7 @@ before(async () => {
 after(() => servidor.close());
 
 const post = (corpo, cabecalhos = {}) =>
-  fetch(`${base}/api/agente`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...cabecalhos }, body: typeof corpo === 'string' ? corpo : JSON.stringify(corpo) });
+  fetch(`${base}/api/agente`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Financas': '1', ...cabecalhos }, body: typeof corpo === 'string' ? corpo : JSON.stringify(corpo) });
 
 test('serve o app com cabeçalhos de segurança', async () => {
   const r = await fetch(`${base}/`);
@@ -34,7 +34,7 @@ test('não deixa sair da pasta do site', async () => {
 });
 
 test('status informa que o assistente existe e pede código', async () => {
-  assert.deepEqual(await (await fetch(`${base}/api/status`)).json(), { assistente: true, exigeCodigo: true });
+  assert.deepEqual(await (await fetch(`${base}/api/status`)).json(), { assistente: true, banco: false, exigeCodigo: true });
 });
 
 test('sem o código certo o assistente não é chamado', async () => {
@@ -64,7 +64,16 @@ test('responde em NDJSON e aplica o limite de pedidos', async () => {
 test('sem chave configurada responde 503', async () => {
   const s = criarServidor({ cliente: null });
   await new Promise((r) => s.listen(0, r));
-  const r = await fetch(`http://127.0.0.1:${s.address().port}/api/agente`, { method: 'POST', body: '{}' });
+  const r = await fetch(`http://127.0.0.1:${s.address().port}/api/agente`, { method: 'POST', headers: { 'X-Financas': '1' }, body: '{}' });
   assert.equal(r.status, 503);
   s.close();
+});
+
+test('sem o cabeçalho X-Financas (pedido vindo de outro site) recusa com 403', async () => {
+  const r = await fetch(`${base}/api/agente`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Codigo-Acesso': 'segredo-123' }, body: JSON.stringify(pedido) });
+  assert.equal(r.status, 403);
+});
+
+test('sem banco, as rotas de conta respondem 404', async () => {
+  assert.equal((await fetch(`${base}/api/conta`)).status, 404);
 });

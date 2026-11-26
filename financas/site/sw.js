@@ -1,6 +1,6 @@
 // Funciona sem internet: tenta a rede primeiro e, sem conexão, usa a última
 // cópia salva. A rota do assistente (/api/) nunca é guardada.
-const CACHE = 'financas-v1';
+const CACHE = 'financas-v2';
 const ARQUIVOS = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/financas.js', 'js/markdown.js', 'js/exemplo.js', 'manifest.webmanifest', 'assets/icone.svg'];
 
 self.addEventListener('install', (e) => {

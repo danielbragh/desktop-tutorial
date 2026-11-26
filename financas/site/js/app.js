@@ -19,7 +19,12 @@ import {
 import { renderizarMarkdown } from './markdown.js';
 import { gerarExemplo } from './exemplo.js';
 
-const CHAVE = 'financas:v1';
+// Dois modos de guardar os dados:
+//  - "conta": o servidor tem banco de dados; os dados ficam na conta da pessoa
+//    (PostgreSQL) e aparecem em qualquer aparelho.
+//  - "local": servidor sem banco; os dados ficam só no navegador.
+const CHAVE_LOCAL = 'financas:v1';
+const CHAVE_MODO = 'financas:modo';
 const $ = (s) => document.querySelector(s);
 const el = (tag, props = {}, ...filhos) => {
   const e = document.createElement(tag);
@@ -44,27 +49,39 @@ function estadoVazio() {
   return { lancamentos: [], dividas: [], conversa: null, codigo: '' };
 }
 
-function carregar() {
+function lerJSONLocal(chave) {
   try {
-    const bruto = localStorage.getItem(CHAVE);
-    if (!bruto) return estadoVazio();
-    const e = JSON.parse(bruto);
-    return { ...estadoVazio(), ...e, lancamentos: Array.isArray(e.lancamentos) ? e.lancamentos : [], dividas: Array.isArray(e.dividas) ? e.dividas : [] };
+    return JSON.parse(localStorage.getItem(chave) || 'null');
   } catch {
-    return estadoVazio();
+    return null;
   }
 }
 
-let estado = carregar();
+function carregarLocal() {
+  const e = lerJSONLocal(CHAVE_LOCAL);
+  if (!e) return estadoVazio();
+  return { ...estadoVazio(), ...e, lancamentos: Array.isArray(e.lancamentos) ? e.lancamentos : [], dividas: Array.isArray(e.dividas) ? e.dividas : [] };
+}
+
+let modo = 'local';
+let usuario = null;
+let estado = estadoVazio();
 let mes = mesDe(hojeISO());
 let filtro = 'todos';
 let abaAtual = 'resumo';
+let statusServidor = null;
+let enviando = false;
 
+const chaveConversa = () => `financas:conversa:${usuario?.id}`;
+
+// No modo conta, o navegador guarda só a conversa com o assistente; os dados
+// em si ficam no banco.
 function salvar() {
   try {
-    localStorage.setItem(CHAVE, JSON.stringify(estado));
+    if (modo === 'conta') localStorage.setItem(chaveConversa(), JSON.stringify(estado.conversa));
+    else localStorage.setItem(CHAVE_LOCAL, JSON.stringify(estado));
   } catch {
-    alert('Não foi possível salvar neste navegador (armazenamento cheio ou bloqueado). Faça um backup em "Dados".');
+    if (modo === 'local') alert('Não foi possível salvar neste navegador (armazenamento cheio ou bloqueado). Faça um backup em "Dados".');
   }
 }
 
@@ -72,13 +89,164 @@ function novoId() {
   return crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
 }
 
+// ---------- Servidor ----------
+
+async function api(metodo, caminho, corpo) {
+  const r = await fetch(`/api/${caminho}`, {
+    method: metodo,
+    credentials: 'same-origin',
+    headers: { 'X-Financas': '1', ...(corpo !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
+  }).catch(() => {
+    throw new Error('Sem conexão com o servidor. Verifique a internet e tente de novo.');
+  });
+  const dados = await r.json().catch(() => ({}));
+  if (r.status === 401 && modo === 'conta' && !caminho.startsWith('conta/')) {
+    usuario = null;
+    mostrarTelaConta('Sua sessão expirou. Entre de novo.');
+  }
+  if (!r.ok) throw new Error(dados.erro || `Erro ${r.status}`);
+  return dados;
+}
+
+const semId = ({ id, criadoEm, ...resto }) => resto;
+
+// Todas as alterações passam por aqui: no modo conta vão ao servidor primeiro
+// e só entram na tela se o banco gravou.
+const repo = {
+  async criarLancamentos(lista) {
+    if (modo === 'conta') estado.lancamentos.push(...(await api('POST', 'lancamentos', { lancamentos: lista })).lancamentos);
+    else estado.lancamentos.push(...lista.map((l) => ({ id: novoId(), criadoEm: Date.now(), ...l })));
+    salvar();
+  },
+  async atualizarLancamento(original, dados) {
+    Object.assign(original, modo === 'conta' ? (await api('PUT', `lancamentos/${original.id}`, dados)).lancamento : dados);
+    salvar();
+  },
+  async excluirLancamento(l) {
+    if (modo === 'conta') await api('DELETE', `lancamentos/${l.id}`);
+    estado.lancamentos = estado.lancamentos.filter((x) => x !== l);
+    salvar();
+  },
+  async criarDivida(d) {
+    estado.dividas.push(modo === 'conta' ? (await api('POST', 'dividas', d)).divida : { id: novoId(), ...d });
+    salvar();
+  },
+  async atualizarDivida(original, dados) {
+    Object.assign(original, modo === 'conta' ? (await api('PUT', `dividas/${original.id}`, dados)).divida : dados);
+    salvar();
+  },
+  async excluirDivida(d) {
+    if (modo === 'conta') await api('DELETE', `dividas/${d.id}`);
+    estado.dividas = estado.dividas.filter((x) => x !== d);
+    salvar();
+  },
+  async substituirTudo({ lancamentos, dividas }) {
+    if (modo === 'conta') {
+      const r = await api('PUT', 'dados', { lancamentos: lancamentos.map(semId), dividas: dividas.map(semId) });
+      estado.lancamentos = r.lancamentos;
+      estado.dividas = r.dividas;
+    } else {
+      estado.lancamentos = lancamentos.map((l) => ({ ...l, id: novoId(), criadoEm: l.criadoEm || Date.now() }));
+      estado.dividas = dividas.map((d) => ({ ...d, id: novoId() }));
+    }
+    salvar();
+  },
+};
+
+async function tentar(fn, ondeMostrarErro) {
+  try {
+    await fn();
+    return true;
+  } catch (e) {
+    if (ondeMostrarErro) ondeMostrarErro.textContent = e.message;
+    else alert(e.message);
+    return false;
+  }
+}
+
+// ---------- Conta ----------
+
+function mostrarTelaConta(aviso) {
+  document.body.classList.add('sem-conta');
+  $('#tela-conta').hidden = false;
+  if (aviso) $('#conta-aviso').textContent = aviso;
+  $('#campo-convite').hidden = !statusServidor?.exigeCodigo;
+  document.querySelectorAll('dialog[open]').forEach((d) => d.close());
+}
+
+async function carregarConta() {
+  const dados = await api('GET', 'dados');
+  const conversa = lerJSONLocal(chaveConversa());
+  estado = { ...estadoVazio(), ...dados, conversa };
+  document.body.classList.remove('sem-conta');
+  $('#tela-conta').hidden = true;
+  irPara('resumo');
+
+  // Dados que estavam só neste navegador (de antes de existir a conta).
+  const local = carregarLocal();
+  const temLocal = local.lancamentos.length || local.dividas.length;
+  if (temLocal && !dados.lancamentos.length && !dados.dividas.length) {
+    if (confirm(`Este aparelho tem ${local.lancamentos.length} lançamento(s) e ${local.dividas.length} dívida(s) salvos fora da conta. Enviar para a sua conta?`)) {
+      const ok = await tentar(() => repo.substituirTudo(local));
+      if (ok) {
+        localStorage.setItem(CHAVE_LOCAL, JSON.stringify({ ...estadoVazio(), codigo: local.codigo }));
+        renderizar();
+      }
+    }
+  }
+}
+
+async function enviarFormConta(ev, caminho) {
+  ev.preventDefault();
+  const form = ev.target;
+  const erro = form.querySelector('.erro');
+  erro.textContent = '';
+  const corpo = Object.fromEntries(new FormData(form));
+  form.classList.add('carregando');
+  const ok = await tentar(async () => {
+    usuario = (await api('POST', caminho, corpo)).usuario;
+  }, erro);
+  form.classList.remove('carregando');
+  if (!ok) return;
+  form.reset();
+  localStorage.setItem(CHAVE_MODO, 'conta');
+  await tentar(carregarConta);
+}
+
+async function sair() {
+  if (!confirm('Sair da conta neste aparelho?')) return;
+  await tentar(() => api('POST', 'conta/sair'));
+  try {
+    localStorage.removeItem(chaveConversa());
+  } catch {}
+  usuario = null;
+  estado = estadoVazio();
+  mostrarTelaConta('Você saiu da conta.');
+}
+
+async function excluirConta() {
+  const senha = prompt('Isto apaga a sua conta e TODOS os lançamentos e dívidas dela, sem volta. Para confirmar, digite a sua senha:');
+  if (!senha) return;
+  const ok = await tentar(() => api('POST', 'conta/excluir', { senha }));
+  if (!ok) return;
+  try {
+    localStorage.removeItem(chaveConversa());
+  } catch {}
+  usuario = null;
+  estado = estadoVazio();
+  mostrarTelaConta('Conta excluída. Os dados foram apagados do banco.');
+}
+
 // ---------- Navegação ----------
 
 function irPara(aba) {
   abaAtual = aba;
   document.body.dataset.aba = aba;
-  document.querySelectorAll('.abas button').forEach((b) => b.toggleAttribute('aria-current', b.dataset.aba === aba));
-  document.querySelectorAll('.abas button[aria-current]').forEach((b) => b.setAttribute('aria-current', 'page'));
+  document.querySelectorAll('.abas button').forEach((b) => {
+    if (b.dataset.aba === aba) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
   document.querySelectorAll('.aba').forEach((s) => (s.hidden = s.id !== `aba-${aba}`));
   renderizar();
   window.scrollTo({ top: 0 });
@@ -90,6 +258,7 @@ function renderizar() {
   if (abaAtual === 'lancamentos') renderLancamentos();
   if (abaAtual === 'dividas') renderDividas();
   if (abaAtual === 'assistente') renderAssistente();
+  if (abaAtual === 'dados') renderDados();
 }
 
 // ---------- Resumo ----------
@@ -110,7 +279,6 @@ function renderResumo() {
 
   $('#alertas').replaceChildren(...d.alertas.map((a) => el('li', { class: a.nivel, text: a.texto })));
 
-  // Grupos
   const grupos = [
     ['essencial', 'Essenciais', r.grupos.essencial],
     ['variavel', 'Variáveis', r.grupos.variavel],
@@ -146,7 +314,6 @@ function renderResumo() {
     );
   }
 
-  // Últimos 6 meses
   const meses = [5, 4, 3, 2, 1, 0].map((p) => resumoDoMes(estado.lancamentos, mesAnterior(mes, p)));
   const teto = Math.max(1, ...meses.flatMap((m) => [m.entradas, m.saidas]));
   $('#grafico-meses').replaceChildren(
@@ -155,9 +322,12 @@ function renderResumo() {
       const sai = el('i', { class: 'saida', title: `Saídas: ${formatarReais(m.saidas)}` });
       ent.style.height = `${(m.entradas / teto) * 100}%`;
       sai.style.height = `${(m.saidas / teto) * 100}%`;
-      const [, mm] = m.mes.split('-').map(Number);
-      const abrev = nomeDoMes(m.mes).slice(0, 3);
-      return el('div', { class: `coluna-mes${idx === 5 ? ' atual' : ''}`, 'aria-label': `${nomeDoMes(m.mes)}: entradas ${formatarReais(m.entradas)}, saídas ${formatarReais(m.saidas)}` }, el('div', { class: 'barras' }, ent, sai), el('small', { text: mm ? abrev : '' }));
+      return el(
+        'div',
+        { class: `coluna-mes${idx === 5 ? ' atual' : ''}`, 'aria-label': `${nomeDoMes(m.mes)}: entradas ${formatarReais(m.entradas)}, saídas ${formatarReais(m.saidas)}` },
+        el('div', { class: 'barras' }, ent, sai),
+        el('small', { text: nomeDoMes(m.mes).slice(0, 3) })
+      );
     })
   );
 }
@@ -189,11 +359,10 @@ function renderLancamentos() {
           { class: 'itens' },
           ...itens.map((l) => {
             const cat = categoria(l.categoria);
-            const marc = el('span', { class: `marcador ${l.tipo === 'entrada' ? 'ponto entrada' : cat.grupo}` });
             return el(
               'button',
               { type: 'button', class: 'item', onclick: () => abrirLancamento(l) },
-              marc,
+              el('span', { class: `marcador ${l.tipo === 'entrada' ? 'ponto entrada' : cat.grupo}` }),
               el('span', { class: 'texto' }, el('strong', { text: l.descricao || cat.nome }), el('small', { text: `${cat.nome}${l.fixo ? ' · fixo' : ''}` })),
               el('span', { class: `valor ${l.tipo === 'entrada' ? 'positivo' : 'negativo'}`, text: `${l.tipo === 'entrada' ? '+' : '−'} ${formatarReais(l.valor)}` })
             );
@@ -217,6 +386,7 @@ function abrirLancamento(l = null) {
   editandoLancamento = l;
   const f = $('#form-lancamento');
   f.reset();
+  f.classList.remove('carregando');
   $('#erro-lancamento').textContent = '';
   $('#titulo-lancamento').textContent = l ? 'Editar lançamento' : 'Novo lançamento';
   $('#excluir-lancamento').hidden = !l;
@@ -232,9 +402,10 @@ function abrirLancamento(l = null) {
   if (!l) f.elements.valor.focus();
 }
 
-function salvarLancamento(ev) {
+async function salvarLancamento(ev) {
   ev.preventDefault();
-  const f = ev.target.elements;
+  const form = ev.target;
+  const f = form.elements;
   const dados = {
     tipo: f.tipo.value,
     valor: paraCentavos(f.valor.value),
@@ -248,23 +419,23 @@ function salvarLancamento(ev) {
     $('#erro-lancamento').textContent = erros.join(' ');
     return;
   }
-  if (editandoLancamento) Object.assign(editandoLancamento, dados);
-  else estado.lancamentos.push({ id: novoId(), criadoEm: Date.now(), ...dados });
-  salvar();
+  form.classList.add('carregando');
+  const ok = await tentar(() => (editandoLancamento ? repo.atualizarLancamento(editandoLancamento, dados) : repo.criarLancamentos([dados])), $('#erro-lancamento'));
+  form.classList.remove('carregando');
+  if (!ok) return;
   $('#dialogo-lancamento').close();
   if (mesDe(dados.data) !== mes) mes = mesDe(dados.data);
   renderizar();
 }
 
-function excluirLancamento() {
+async function excluirLancamento() {
   if (!editandoLancamento || !confirm('Excluir este lançamento?')) return;
-  estado.lancamentos = estado.lancamentos.filter((l) => l !== editandoLancamento);
-  salvar();
+  if (!(await tentar(() => repo.excluirLancamento(editandoLancamento), $('#erro-lancamento')))) return;
   $('#dialogo-lancamento').close();
   renderizar();
 }
 
-function repetirFixos() {
+async function repetirFixos() {
   const anterior = mesAnterior(mes);
   const fixos = lancamentosDoMes(estado.lancamentos, anterior).filter((l) => l.fixo);
   if (!fixos.length) {
@@ -280,11 +451,11 @@ function repetirFixos() {
   if (!confirm(`Copiar ${novos.length} lançamento(s) fixo(s) de ${nomeDoMes(anterior)} para ${nomeDoMes(mes)}?`)) return;
   const [a, m] = mes.split('-').map(Number);
   const ultimoDia = new Date(Date.UTC(a, m, 0)).getUTCDate();
-  for (const l of novos) {
+  const copias = novos.map((l) => {
     const dia = Math.min(Number(l.data.slice(8, 10)), ultimoDia);
-    estado.lancamentos.push({ ...l, id: novoId(), criadoEm: Date.now(), data: `${mes}-${String(dia).padStart(2, '0')}` });
-  }
-  salvar();
+    return { ...semId(l), data: `${mes}-${String(dia).padStart(2, '0')}` };
+  });
+  await tentar(() => repo.criarLancamentos(copias));
   renderizar();
 }
 
@@ -332,6 +503,7 @@ function abrirDivida(d = null) {
   editandoDivida = d;
   const f = $('#form-divida');
   f.reset();
+  f.classList.remove('carregando');
   $('#erro-divida').textContent = '';
   $('#titulo-divida').textContent = d ? 'Editar dívida' : 'Nova dívida';
   $('#excluir-divida').hidden = !d;
@@ -344,9 +516,10 @@ function abrirDivida(d = null) {
   $('#dialogo-divida').showModal();
 }
 
-function salvarDivida(ev) {
+async function salvarDivida(ev) {
   ev.preventDefault();
-  const f = ev.target.elements;
+  const form = ev.target;
+  const f = form.elements;
   const juros = Number(String(f.jurosMes.value).replace('%', '').replace(',', '.').trim());
   const dados = {
     nome: f.nome.value.trim(),
@@ -359,35 +532,26 @@ function salvarDivida(ev) {
     $('#erro-divida').textContent = erros.join(' ');
     return;
   }
-  if (editandoDivida) Object.assign(editandoDivida, dados);
-  else estado.dividas.push({ id: novoId(), ...dados });
-  salvar();
+  form.classList.add('carregando');
+  const ok = await tentar(() => (editandoDivida ? repo.atualizarDivida(editandoDivida, dados) : repo.criarDivida(dados)), $('#erro-divida'));
+  form.classList.remove('carregando');
+  if (!ok) return;
   $('#dialogo-divida').close();
   renderizar();
 }
 
-function excluirDivida() {
+async function excluirDivida() {
   if (!editandoDivida || !confirm(`Excluir "${editandoDivida.nome}"?`)) return;
-  estado.dividas = estado.dividas.filter((d) => d !== editandoDivida);
-  salvar();
+  if (!(await tentar(() => repo.excluirDivida(editandoDivida), $('#erro-divida')))) return;
   $('#dialogo-divida').close();
   renderizar();
 }
 
 // ---------- Assistente ----------
 
-let statusServidor = null;
-let enviando = false;
-
-async function verificarServidor() {
-  try {
-    const r = await fetch('/api/status', { cache: 'no-store' });
-    statusServidor = r.ok ? await r.json() : { assistente: false, offline: false };
-  } catch {
-    statusServidor = { assistente: false, offline: true };
-  }
-  if (abaAtual === 'assistente') renderAssistente();
-}
+// Só no modo local o assistente é protegido por código; no modo conta,
+// pelo login.
+const precisaCodigo = () => modo === 'local' && statusServidor?.exigeCodigo && !estado.codigo;
 
 function contextoAtual() {
   return contextoParaAgente(estado.lancamentos, estado.dividas, mes);
@@ -399,10 +563,10 @@ function renderAssistente() {
   if (statusServidor && !statusServidor.assistente) {
     indisponivel.hidden = false;
     indisponivel.textContent = statusServidor.offline
-      ? 'Sem conexão com o servidor. Seus lançamentos continuam funcionando; o assistente volta quando a internet voltar.'
+      ? 'Sem conexão com o servidor. O assistente volta quando a internet voltar.'
       : 'O assistente de IA não está configurado neste servidor (falta a chave ANTHROPIC_API_KEY). Veja o README do app.';
   } else indisponivel.hidden = true;
-  $('#assistente-codigo').hidden = !(statusServidor?.exigeCodigo && !estado.codigo);
+  $('#assistente-codigo').hidden = !precisaCodigo();
 
   const contexto = conv?.contexto || contextoAtual();
   $('#contexto-enviado').textContent = JSON.stringify(contexto, null, 2);
@@ -410,9 +574,8 @@ function renderAssistente() {
     ? `Conversa sobre ${nomeDoMes(conv.mes)}, com os dados de ${new Date(conv.inicio).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}. Mudou algo? Toque em "Nova conversa".`
     : `A conversa vai usar os dados de ${nomeDoMes(mes)}.`;
 
-  const chat = $('#chat');
   const msgs = conv?.mensagens || [];
-  chat.replaceChildren(...msgs.map((m) => balao(m)));
+  $('#chat').replaceChildren(...msgs.map((m) => balao(m)));
   $('#sugestoes').hidden = msgs.length > 0;
   $('#enviar').disabled = enviando;
 }
@@ -428,7 +591,7 @@ function balao(m) {
 async function perguntar(texto) {
   texto = texto.trim();
   if (!texto || enviando) return;
-  if (statusServidor?.exigeCodigo && !estado.codigo) {
+  if (precisaCodigo()) {
     renderAssistente();
     $('#codigo').focus();
     return;
@@ -440,9 +603,8 @@ async function perguntar(texto) {
   enviando = true;
   renderAssistente();
 
-  const chat = $('#chat');
   const resposta = el('div', { class: 'msg assistente' }, el('span', { class: 'pensando', text: 'Analisando seus números' }));
-  chat.append(resposta);
+  $('#chat').append(resposta);
   resposta.scrollIntoView({ block: 'end', behavior: 'smooth' });
 
   let acumulado = '';
@@ -451,12 +613,13 @@ async function perguntar(texto) {
   try {
     const r = await fetch('/api/agente', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(estado.codigo ? { 'X-Codigo-Acesso': estado.codigo } : {}) },
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Financas': '1', ...(modo === 'local' && estado.codigo ? { 'X-Codigo-Acesso': estado.codigo } : {}) },
       body: JSON.stringify({ contexto: conv.contexto, mensagens: conv.mensagens.map(({ papel, texto }) => ({ papel, texto })) }),
     });
     if (!r.ok) {
       const corpo = await r.json().catch(() => ({}));
-      if (r.status === 401) {
+      if (r.status === 401 && modo === 'local') {
         estado.codigo = '';
         salvar();
       }
@@ -494,7 +657,7 @@ async function perguntar(texto) {
   if (acumulado) {
     conv.mensagens.push({ papel: 'assistente', texto: acumulado, ...(aviso || erro ? { aviso: aviso || erro } : {}) });
   } else {
-    // Sem resposta: desfaz a pergunta para que a conversa continue alternando
+    // Sem resposta: desfaz a pergunta para a conversa continuar alternando
     // usuário/assistente, e devolve o texto à caixa para tentar de novo.
     conv.mensagens.pop();
     if (!conv.mensagens.length) estado.conversa = null;
@@ -507,6 +670,15 @@ async function perguntar(texto) {
 }
 
 // ---------- Dados ----------
+
+function renderDados() {
+  $('#cartao-conta').hidden = modo !== 'conta';
+  if (usuario) $('#conta-info').textContent = `Conectado como ${usuario.nome} (${usuario.email}).`;
+  $('#onde-ficam').textContent =
+    modo === 'conta'
+      ? 'Seus lançamentos e dívidas ficam guardados no banco de dados, na sua conta: aparecem em qualquer aparelho em que você entrar. O backup serve como cópia extra.'
+      : 'Os lançamentos e dívidas ficam salvos só neste navegador. Faça um backup de vez em quando e use-o para levar os dados para outro aparelho.';
+}
 
 function baixar(nome, conteudo, tipo) {
   const url = URL.createObjectURL(new Blob([conteudo], { type: tipo }));
@@ -521,18 +693,18 @@ async function importar(ev) {
   const arquivo = ev.target.files[0];
   ev.target.value = '';
   if (!arquivo) return;
+  let dados;
   try {
-    const dados = JSON.parse(await arquivo.text());
+    dados = JSON.parse(await arquivo.text());
     if (!Array.isArray(dados.lancamentos) || !Array.isArray(dados.dividas)) throw new Error('formato');
-    const validos = dados.lancamentos.filter((l) => validarLancamento(l).length === 0);
-    const dividas = dados.dividas.filter((d) => validarDivida(d).length === 0);
-    if (!confirm(`Restaurar ${validos.length} lançamento(s) e ${dividas.length} dívida(s)? Os dados atuais serão substituídos.`)) return;
-    estado = { ...estadoVazio(), codigo: estado.codigo, lancamentos: validos.map((l) => ({ id: l.id || novoId(), ...l })), dividas: dividas.map((d) => ({ id: d.id || novoId(), ...d })) };
-    salvar();
-    renderizar();
   } catch {
     alert('Arquivo de backup inválido.');
+    return;
   }
+  const lancamentos = dados.lancamentos.filter((l) => validarLancamento(l).length === 0);
+  const dividas = dados.dividas.filter((d) => validarDivida(d).length === 0);
+  if (!confirm(`Restaurar ${lancamentos.length} lançamento(s) e ${dividas.length} dívida(s)? Os dados atuais serão substituídos.`)) return;
+  if (await tentar(() => repo.substituirTudo({ lancamentos, dividas }))) renderizar();
 }
 
 // ---------- Eventos ----------
@@ -603,29 +775,76 @@ $('#exportar-json').addEventListener('click', () =>
 );
 $('#importar-json').addEventListener('change', importar);
 $('#exportar-csv').addEventListener('click', () => baixar(`financas-lancamentos-${hojeISO()}.csv`, paraCSV(estado.lancamentos), 'text/csv;charset=utf-8'));
-$('#carregar-exemplo').addEventListener('click', () => {
+$('#carregar-exemplo').addEventListener('click', async () => {
   if ((estado.lancamentos.length || estado.dividas.length) && !confirm('Substituir seus dados pelo exemplo?')) return;
-  const ex = gerarExemplo(mes);
-  estado = { ...estadoVazio(), codigo: estado.codigo, ...ex };
-  salvar();
-  irPara('resumo');
+  if (await tentar(() => repo.substituirTudo(gerarExemplo(mes)))) irPara('resumo');
 });
-$('#apagar-tudo').addEventListener('click', () => {
-  if (!confirm('Apagar todos os lançamentos, dívidas e a conversa deste navegador? Isso não pode ser desfeito.')) return;
-  estado = { ...estadoVazio(), codigo: estado.codigo };
-  salvar();
-  irPara('resumo');
+$('#apagar-tudo').addEventListener('click', async () => {
+  if (!confirm('Apagar todos os lançamentos e dívidas? Isso não pode ser desfeito.')) return;
+  if (await tentar(() => repo.substituirTudo({ lancamentos: [], dividas: [] }))) {
+    estado.conversa = null;
+    salvar();
+    irPara('resumo');
+  }
 });
+$('#sair').addEventListener('click', sair);
+$('#excluir-conta').addEventListener('click', excluirConta);
+
+$('#form-entrar').addEventListener('submit', (e) => enviarFormConta(e, 'conta/entrar'));
+$('#form-cadastro').addEventListener('submit', (e) => enviarFormConta(e, 'conta/cadastro'));
+document.querySelectorAll('[data-ir]').forEach((b) =>
+  b.addEventListener('click', () => {
+    $('#form-entrar').hidden = b.dataset.ir !== 'entrar';
+    $('#form-cadastro').hidden = b.dataset.ir !== 'cadastro';
+    $(`#form-${b.dataset.ir} input`).focus();
+  })
+);
 
 window.addEventListener('storage', (e) => {
-  if (e.key === CHAVE) {
-    estado = carregar();
+  if (modo === 'local' && e.key === CHAVE_LOCAL) {
+    estado = carregarLocal();
     renderizar();
   }
 });
 
-irPara('resumo');
-verificarServidor();
+// ---------- Início ----------
+
+async function iniciar() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    statusServidor = r.ok ? await r.json() : { assistente: false };
+  } catch {
+    statusServidor = { assistente: false, offline: true };
+  }
+
+  if (statusServidor.banco) {
+    modo = 'conta';
+    localStorage.setItem(CHAVE_MODO, 'conta');
+    try {
+      usuario = (await api('GET', 'conta')).usuario;
+    } catch {
+      usuario = null;
+    }
+    if (!usuario) {
+      mostrarTelaConta();
+      return;
+    }
+    if (!(await tentar(carregarConta))) mostrarTelaConta('Não foi possível carregar seus dados. Tente de novo.');
+    return;
+  }
+
+  if (statusServidor.offline && localStorage.getItem(CHAVE_MODO) === 'conta') {
+    mostrarTelaConta('Sem conexão com o servidor. Seus dados estão na sua conta e voltam a aparecer quando a internet voltar.');
+    $('#form-entrar').hidden = true;
+    $('#form-cadastro').hidden = true;
+    return;
+  }
+  modo = 'local';
+  estado = carregarLocal();
+  irPara('resumo');
+}
+
+iniciar();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
