@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Finanças</title>
+  <meta name="description" content="Controle de entradas e saídas com um assistente de IA que ajuda a sair do vermelho.">
+  <meta name="theme-color" content="#0f766e">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/icone.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <header class="topo">
+    <div class="marca"><img src="assets/icone.svg" alt="" width="28" height="28"><span>Finanças</span></div>
+    <div class="seletor-mes" aria-label="Mês">
+      <button type="button" class="icone" id="mes-anterior" aria-label="Mês anterior">‹</button>
+      <span id="mes-atual">—</span>
+      <button type="button" class="icone" id="mes-seguinte" aria-label="Próximo mês">›</button>
+    </div>
+  </header>
+
+  <nav class="abas" aria-label="Seções">
+    <button type="button" data-aba="resumo" aria-current="page"><span aria-hidden="true">⌂</span>Resumo</button>
+    <button type="button" data-aba="lancamentos"><span aria-hidden="true">⇅</span>Lançamentos</button>
+    <button type="button" data-aba="dividas"><span aria-hidden="true">▤</span>Dívidas</button>
+    <button type="button" data-aba="assistente"><span aria-hidden="true">✦</span>Assistente</button>
+    <button type="button" data-aba="dados"><span aria-hidden="true">⋯</span>Dados</button>
+  </nav>
+
+  <main>
+    <!-- RESUMO -->
+    <section id="aba-resumo" class="aba">
+      <div class="cartao status" id="status">
+        <p class="rotulo" id="status-rotulo">Saldo do mês</p>
+        <p class="valor-grande" id="status-saldo">R$ 0,00</p>
+        <div class="linha-numeros">
+          <div><span class="rotulo">Entradas</span><strong id="status-entradas" class="positivo">R$ 0,00</strong></div>
+          <div><span class="rotulo">Saídas</span><strong id="status-saidas" class="negativo">R$ 0,00</strong></div>
+          <div><span class="rotulo">Acumulado</span><strong id="status-acumulado">R$ 0,00</strong></div>
+        </div>
+      </div>
+
+      <div class="cartao">
+        <h2>Diagnóstico</h2>
+        <ul class="alertas" id="alertas"></ul>
+        <button type="button" class="botao primario largo" id="pedir-dicas">✦ Pedir dicas ao assistente</button>
+      </div>
+
+      <div class="cartao">
+        <h2>Para onde foi o dinheiro</h2>
+        <div class="barra-grupos" id="barra-grupos" aria-hidden="true"></div>
+        <ul class="legenda" id="legenda-grupos"></ul>
+        <ul class="categorias" id="categorias"></ul>
+      </div>
+
+      <div class="cartao">
+        <h2>Últimos 6 meses</h2>
+        <div class="grafico-meses" id="grafico-meses"></div>
+        <ul class="legenda"><li><i class="ponto entrada"></i>Entradas</li><li><i class="ponto saida"></i>Saídas</li></ul>
+      </div>
+    </section>
+
+    <!-- LANÇAMENTOS -->
+    <section id="aba-lancamentos" class="aba" hidden>
+      <div class="barra-acoes">
+        <div class="filtro" role="group" aria-label="Filtrar">
+          <button type="button" data-filtro="todos" aria-pressed="true">Todos</button>
+          <button type="button" data-filtro="entrada" aria-pressed="false">Entradas</button>
+          <button type="button" data-filtro="saida" aria-pressed="false">Saídas</button>
+        </div>
+        <button type="button" class="botao" id="repetir-fixos" title="Copia para este mês os lançamentos marcados como fixos no mês anterior">↻ Repetir fixos</button>
+      </div>
+      <div id="lista-lancamentos"></div>
+    </section>
+
+    <!-- DÍVIDAS -->
+    <section id="aba-dividas" class="aba" hidden>
+      <div class="cartao">
+        <h2>Suas dívidas</h2>
+        <p class="ajuda">Cadastre cartão, cheque especial, empréstimos e acordos. A lista fica na ordem sugerida para quitar: <strong>maior juro primeiro</strong> (método avalanche), que é o que faz você pagar menos juros no total.</p>
+        <div class="linha-numeros" id="dividas-totais"></div>
+      </div>
+      <div id="lista-dividas"></div>
+      <button type="button" class="botao primario largo" id="nova-divida">+ Cadastrar dívida</button>
+    </section>
+
+    <!-- ASSISTENTE -->
+    <section id="aba-assistente" class="aba" hidden>
+      <div class="cartao aviso" id="assistente-indisponivel" hidden></div>
+      <div class="cartao" id="assistente-codigo" hidden>
+        <h2>Código de acesso</h2>
+        <p class="ajuda">Este servidor pede um código para usar o assistente.</p>
+        <form id="form-codigo" class="linha-form">
+          <input type="password" id="codigo" autocomplete="current-password" placeholder="Código" required>
+          <button class="botao primario">Salvar</button>
+        </form>
+      </div>
+      <div class="cabecalho-chat">
+        <details class="enviado">
+          <summary>O que é enviado ao assistente</summary>
+          <p class="ajuda">Só um resumo: totais dos últimos meses, gastos por categoria, as 15 maiores saídas do mês, suas dívidas e os alertas. Seus dados ficam guardados neste aparelho; o resumo abaixo vai para o serviço de IA (Claude, da Anthropic) apenas quando você faz uma pergunta.</p>
+          <pre id="contexto-enviado"></pre>
+        </details>
+        <button type="button" class="botao" id="nova-conversa">Nova conversa</button>
+      </div>
+      <p class="ajuda" id="conversa-info"></p>
+      <div class="chat" id="chat" aria-live="polite"></div>
+      <div class="sugestoes" id="sugestoes">
+        <button type="button">Como eu saio do vermelho este mês?</button>
+        <button type="button">Qual dívida devo pagar primeiro?</button>
+        <button type="button">Onde posso cortar gastos sem sofrer?</button>
+        <button type="button">Monte um plano de 3 meses para mim</button>
+      </div>
+      <form id="form-chat" class="caixa-chat">
+        <textarea id="pergunta" rows="2" maxlength="4000" placeholder="Pergunte sobre suas finanças…" required></textarea>
+        <button class="botao primario" id="enviar">Enviar</button>
+      </form>
+    </section>
+
+    <!-- DADOS -->
+    <section id="aba-dados" class="aba" hidden>
+      <div class="cartao">
+        <h2>Seus dados</h2>
+        <p class="ajuda">Os lançamentos e dívidas ficam salvos <strong>só neste navegador</strong>. Faça um backup de vez em quando e use-o para levar os dados para outro aparelho.</p>
+        <div class="grade-botoes">
+          <button type="button" class="botao" id="exportar-json">⬇ Backup (.json)</button>
+          <label class="botao">⬆ Restaurar backup<input type="file" id="importar-json" accept="application/json,.json" hidden></label>
+          <button type="button" class="botao" id="exportar-csv">⬇ Planilha (.csv)</button>
+        </div>
+      </div>
+      <div class="cartao">
+        <h2>Experimentar</h2>
+        <p class="ajuda">Carrega 3 meses de lançamentos fictícios para ver o app e o assistente funcionando. Substitui os dados atuais.</p>
+        <button type="button" class="botao" id="carregar-exemplo">Carregar exemplo</button>
+      </div>
+      <div class="cartao">
+        <h2>Apagar</h2>
+        <button type="button" class="botao perigo" id="apagar-tudo">Apagar todos os dados</button>
+      </div>
+      <p class="ajuda centro">O assistente dá orientação educativa e pode errar. Confira os números antes de decidir.</p>
+    </section>
+  </main>
+
+  <button type="button" class="fab" id="novo-lancamento" aria-label="Novo lançamento">+</button>
+
+  <!-- Formulário de lançamento -->
+  <dialog id="dialogo-lancamento">
+    <form method="dialog" id="form-lancamento" novalidate>
+      <h2 id="titulo-lancamento">Novo lançamento</h2>
+      <div class="alternar" role="radiogroup" aria-label="Tipo">
+        <label><input type="radio" name="tipo" value="saida" checked><span>Saída</span></label>
+        <label><input type="radio" name="tipo" value="entrada"><span>Entrada</span></label>
+      </div>
+      <label>Valor (R$)<input name="valor" inputmode="decimal" autocomplete="off" placeholder="0,00" required></label>
+      <label>Data<input type="date" name="data" required></label>
+      <label>Categoria<select name="categoria" required></select></label>
+      <label>Descrição <small>(opcional)</small><input name="descricao" maxlength="120" placeholder="Ex.: aluguel, iFood, salário"></label>
+      <label class="check"><input type="checkbox" name="fixo"> Repete todo mês (fixo)</label>
+      <p class="erro" id="erro-lancamento" role="alert"></p>
+      <div class="acoes-dialogo">
+        <button type="button" class="botao perigo" id="excluir-lancamento" hidden>Excluir</button>
+        <span class="espaco"></span>
+        <button type="button" class="botao" data-fechar>Cancelar</button>
+        <button class="botao primario" value="salvar">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Formulário de dívida -->
+  <dialog id="dialogo-divida">
+    <form method="dialog" id="form-divida" novalidate>
+      <h2 id="titulo-divida">Nova dívida</h2>
+      <label>Nome<input name="nome" maxlength="60" placeholder="Ex.: cartão de crédito, cheque especial" required></label>
+      <label>Quanto falta pagar (R$)<input name="saldo" inputmode="decimal" autocomplete="off" placeholder="0,00" required></label>
+      <label>Juros ao mês (%)<input name="jurosMes" inputmode="decimal" autocomplete="off" placeholder="Ex.: 12,5" required>
+        <small>Está no contrato ou na fatura (CET mensal). Rotativo do cartão costuma passar de 10%.</small></label>
+      <label>Parcela ou pagamento mensal (R$)<input name="parcela" inputmode="decimal" autocomplete="off" placeholder="0,00" required></label>
+      <p class="erro" id="erro-divida" role="alert"></p>
+      <div class="acoes-dialogo">
+        <button type="button" class="botao perigo" id="excluir-divida" hidden>Excluir</button>
+        <span class="espaco"></span>
+        <button type="button" class="botao" data-fechar>Cancelar</button>
+        <button class="botao primario" value="salvar">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

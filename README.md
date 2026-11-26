@@ -4,8 +4,10 @@ Aplicação web para apoiar a rotina do setor de RH: cadastro de funcionários e
 obras, lançamento de faltas/atestados, cálculo da PL (Participação nos
 Lucros) e um dashboard com indicadores.
 
-> Este repositório também contém o app **Inspeção de Cobertura**, independente
-> do Sistema de RH: veja [`inspecao-predial/`](inspecao-predial/README.md).
+> Este repositório também contém, independentes do Sistema de RH, o app
+> **Inspeção de Cobertura** ([`inspecao-predial/`](inspecao-predial/README.md))
+> e o app **Finanças**, controle de entradas e saídas com assistente de IA
+> ([`financas/`](financas/README.md)).
 
 ## Funcionalidades
 
