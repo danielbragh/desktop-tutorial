@@ -1,0 +1,20 @@
+{
+  "name": "financas",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Controle de entradas e saídas com um agente de IA (Claude) que dá dicas para sair do vermelho.",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node servidor.js",
+    "dev": "node --watch servidor.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@netlify/server": "^0.1.6",
+    "pg": "^8.23.1"
+  }
+}

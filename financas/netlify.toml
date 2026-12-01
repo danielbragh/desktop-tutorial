@@ -1,0 +1,32 @@
+# Netlify: base directory = financas. Os arquivos de site/ vão pela CDN e
+# /api/* vai para o servidor em netlify/server/index.mjs (Netlify Server).
+# Segredos (DATABASE_URL, CODIGO_ACESSO, ANTHROPIC_API_KEY) ficam só no painel
+# do Netlify, nunca aqui.
+
+[build]
+  publish = "site"
+
+[build.environment]
+  # Netlify Server exige Node 24+ no build.
+  NODE_VERSION = "24"
+
+# Mesmos cabeçalhos de segurança que o servidor usa (as respostas do
+# servidor já levam os seus; estes valem para os arquivos estáticos).
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "same-origin"
+    X-Frame-Options = "DENY"
+    Permissions-Policy = "camera=(), geolocation=(), microphone=()"
+    Content-Security-Policy = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache"
