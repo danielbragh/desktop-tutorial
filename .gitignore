@@ -3,3 +3,4 @@ uploads/atestados/*
 !uploads/atestados/.gitkeep
 .env
 *.log
+.netlify/

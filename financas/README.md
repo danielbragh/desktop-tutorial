@@ -92,7 +92,7 @@ conta no primeiro login (só quando a conta ainda está vazia).
 
 Projeto **`financas`** no Neon (PostgreSQL 17, região EUA Leste), banco
 `financas`, criado vazio, já com as tabelas. O esquema está em
-[`banco/esquema.sql`](banco/esquema.sql) e o servidor o aplica sozinho ao
+[`banco/esquema.js`](banco/esquema.js) e o servidor o aplica sozinho ao
 iniciar (`CREATE … IF NOT EXISTS`: não apaga nada).
 
 | Tabela | O que guarda |

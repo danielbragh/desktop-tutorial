@@ -1,3 +1,7 @@
+// Esquema do banco do app Finanças (PostgreSQL 13+), em módulo JS para ir
+// junto no pacote do servidor (no Netlify, arquivos lidos do disco não vão).
+// Para ver/rodar à mão: node -e "import('./banco/esquema.js').then(m => console.log(m.ESQUEMA))"
+export const ESQUEMA = `
 -- Esquema do banco do app Finanças (PostgreSQL 13+).
 -- Aplicado automaticamente pelo servidor na inicialização: todos os comandos
 -- são idempotentes (IF NOT EXISTS), então rodar de novo não apaga nada.
@@ -55,3 +59,4 @@ CREATE TABLE IF NOT EXISTS dividas (
   atualizado_em     timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS dividas_usuario ON dividas (usuario_id);
+`;

@@ -1,9 +1,9 @@
 // Acesso ao PostgreSQL. Toda função de dados recebe o usuarioId e filtra por
 // ele: é isso que impede uma conta de ver ou mexer nos dados de outra.
 // Todas as consultas são parametrizadas ($1, $2…), nunca texto concatenado.
-import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { BLOQUEIO_MINUTOS, MAX_TENTATIVAS, SESSAO_DIAS } from './contas.js';
+import { ESQUEMA } from '../banco/esquema.js';
 
 // date -> "AAAA-MM-DD" (sem fuso), bigint -> número, numeric -> número.
 pg.types.setTypeParser(1082, (v) => v);
@@ -37,8 +37,7 @@ export function criarPool(url, { ssl } = {}) {
 }
 
 export async function aplicarEsquema(pool) {
-  const sql = await readFile(new URL('../banco/esquema.sql', import.meta.url), 'utf8');
-  await pool.query(sql);
+  await pool.query(ESQUEMA);
 }
 
 export function criarBanco(pool) {
