@@ -164,6 +164,26 @@ TESTE_DATABASE_URL='postgres://usuario@localhost:5432/financas_teste' npm test
 
 ## Publicar
 
+### Netlify (como está hoje)
+
+Projeto **financas-app-4q62** no Netlify. Os arquivos de `site/` vão pela CDN e
+`/api/*` vai para o servidor em `netlify/server/index.mjs` (Netlify Server, um
+servidor Node de longa duração). Configuração em `netlify.toml`.
+
+Variáveis do projeto (Project configuration → Environment variables):
+`DATABASE_URL` e `CODIGO_ACESSO` (obrigatórias: sem elas o servidor não sobe e
+a publicação não vai ao ar) e `ANTHROPIC_API_KEY` (sem ela, só o assistente
+fica desligado). Depois de mudar uma variável, publique de novo.
+
+Para publicar pela linha de comando (Node 24+ e Netlify CLI 27.17+):
+
+```bash
+cd financas
+npx netlify-cli deploy --prod --site 539535ed-e18f-47a6-b305-ab8ad505385f
+```
+
+### Render (alternativa)
+
 É um app Node com servidor próprio (a chave da API não pode ir para o
 navegador), então precisa de um serviço que rode Node, como Render, Railway ou
 Fly.io. No Render: **New + → Web Service**, escolha este repositório e use:
@@ -190,7 +210,9 @@ produção o servidor **não sobe sem ele**.
 ```
 financas/
 ├── servidor.js          servidor HTTP: site, contas, dados e /api/agente
-├── banco/esquema.sql    tabelas do PostgreSQL
+├── banco/esquema.js     tabelas do PostgreSQL
+├── netlify/server/      entrada do servidor no Netlify Server
+├── netlify.toml         configuração do Netlify
 ├── lib/banco.js         consultas ao banco (sempre filtradas por usuário)
 ├── lib/contas.js        senhas (scrypt), sessões e cookies
 ├── lib/agente.js        instruções do assistente e chamada ao Claude
