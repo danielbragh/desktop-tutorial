@@ -209,3 +209,21 @@ test('excluir a conta apaga os dados dela (cascade)', { skip: pular }, async () 
     assert.equal(c.rows[0].n, 0, t);
   }
 });
+
+test('banco derrubando conexões paradas não derruba o servidor', { skip: pular }, async () => {
+  const b = navegador();
+  await b('POST', 'conta/entrar', { email: 'ana@exemplo.com', senha: SENHA });
+  assert.equal((await b('GET', 'dados')).status, 200); // deixa conexões abertas no pool
+  const original = console.error;
+  console.error = () => {};
+  try {
+    // simula o Neon suspendendo o banco: mata as conexões do servidor
+    const admin = criarPool(URL_TESTE);
+    await admin.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()');
+    await admin.end();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal((await b('GET', 'dados')).status, 200); // o pool reconecta
+  } finally {
+    console.error = original;
+  }
+});

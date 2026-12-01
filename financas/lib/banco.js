@@ -27,7 +27,13 @@ const paraDivida = (r) => ({ id: r.id, nome: r.nome, saldo: r.saldo_centavos, ju
 const paraUsuario = (r) => r && { id: r.id, nome: r.nome, email: r.email };
 
 export function criarPool(url, { ssl } = {}) {
-  return new pg.Pool({ connectionString: url, ssl: ssl ? { rejectUnauthorized: true } : undefined, max: 5 });
+  const pool = new pg.Pool({ connectionString: url, ssl: ssl ? { rejectUnauthorized: true } : undefined, max: 5 });
+  // O banco pode encerrar uma conexão parada (o Neon faz isso quando o banco
+  // "dorme" por falta de uso, ou em manutenção). Sem este tratamento o erro
+  // derruba o servidor inteiro; com ele, a conexão é descartada e o pool abre
+  // outra no próximo pedido.
+  pool.on('error', (e) => console.error('[banco] conexão ociosa encerrada:', e.message));
+  return pool;
 }
 
 export async function aplicarEsquema(pool) {
