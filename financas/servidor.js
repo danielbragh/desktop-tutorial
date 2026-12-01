@@ -12,6 +12,9 @@
 //   CODIGO_ACESSO      com banco: código de convite pedido ao criar conta;
 //                      sem banco: senha pedida antes de usar o assistente.
 //                      Obrigatório com NODE_ENV=production.
+//   GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET
+//                      cliente OAuth do Google Cloud: liga o "Continuar com
+//                      o Google" (opcional; precisa do banco)
 //   PORT               porta HTTP (padrão 3100)
 //   TRUST_PROXY=true   atrás de proxy (Render, Railway…): usa o IP real
 import { createServer } from 'node:http';
@@ -35,6 +38,7 @@ import {
   verificarSenha,
 } from './lib/contas.js';
 import { validarDivida, validarLancamento } from './site/js/financas.js';
+import { COOKIE_OAUTH, ErroGoogle, criarEstado, lerEstado, trocarCodigo, urlDeAutorizacao, validarIdToken } from './lib/google.js';
 
 const RAIZ = fileURLToPath(new URL('./site/', import.meta.url));
 const TIPOS = {
@@ -145,6 +149,8 @@ export function criarServidor({
   cookieSeguro = false,
   limitador = criarLimitador(),
   limitadorLogin = criarLimitador({ maximo: 10, janelaMs: 15 * 60 * 1000 }),
+  // { clientId, clientSecret, trocarCodigo? } — trocarCodigo é trocado nos testes
+  google = null,
 } = {}) {
   const ipDe = (req) => (trustProxy && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
 
@@ -193,7 +199,9 @@ export function criarServidor({
     if (registro?.bloqueado_ate && new Date(registro.bloqueado_ate) > new Date()) {
       throw new ErroHttp(423, 'Conta bloqueada por excesso de tentativas. Tente de novo em 15 minutos.');
     }
-    const ok = await verificarSenha(senha, registro ? registro.senha_hash : await hashParaComparacaoFalsa());
+    // Sem conta, ou conta só do Google (sem senha): compara com um hash falso
+    // para o tempo de resposta não revelar qual é o caso.
+    const ok = (await verificarSenha(senha, registro?.senha_hash || (await hashParaComparacaoFalsa()))) && !!registro?.senha_hash;
     if (!registro || !ok) {
       if (registro) await banco.registrarFalha(registro.id);
       throw new ErroHttp(401, 'E-mail ou senha incorretos.');
@@ -212,9 +220,76 @@ export function criarServidor({
     const u = await exigirUsuario(req);
     const c = await lerJSON(req);
     const hash = await banco.buscarSenhaHash(u.id);
-    if (!hash || !(await verificarSenha(typeof c.senha === 'string' ? c.senha : '', hash))) throw new ErroHttp(403, 'Senha incorreta.');
+    if (hash) {
+      if (!(await verificarSenha(typeof c.senha === 'string' ? c.senha : '', hash))) throw new ErroHttp(403, 'Senha incorreta.');
+    } else {
+      // Conta criada só pelo Google (sem senha): confirma digitando o e-mail.
+      if (String(c.confirmacao || '').trim().toLowerCase() !== (await banco.buscarEmail(u.id))) throw new ErroHttp(403, 'Para confirmar, digite o e-mail da conta.');
+    }
     await banco.excluirUsuario(u.id); // apaga sessões, lançamentos e dívidas junto (CASCADE)
     enviarJSON(res, 200, { ok: true }, { 'Set-Cookie': cookieApagado({ seguro: cookieSeguro }) });
+  }
+
+  // ---------- Google ----------
+
+  const enderecoRetorno = (req) => `${cookieSeguro ? 'https' : 'http'}://${req.headers.host}/api/conta/google/retorno`;
+  const cookieOAuth = (valor, maxAge) =>
+    `${COOKIE_OAUTH}=${valor}; Path=/api/conta/google; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${cookieSeguro ? '; Secure' : ''}`;
+
+  async function googleIniciar(req, res) {
+    if (!google) throw new ErroHttp(404, 'Login com Google não configurado neste servidor.');
+    if (!limitadorLogin(`login:${ipDe(req)}`)) throw new ErroHttp(429, 'Muitas tentativas. Espere alguns minutos.');
+    const c = await lerJSON(req);
+    const intencao = c.intencao === 'cadastro' ? 'cadastro' : 'entrar';
+    let convite = !codigoAcesso;
+    if (intencao === 'cadastro' && codigoAcesso) {
+      if (!igualSeguro(c.codigo || '', codigoAcesso)) throw new ErroHttp(403, 'Código de convite incorreto.');
+      convite = true;
+    }
+    const { dados, cookie } = criarEstado({ convite, intencao }, google.clientSecret);
+    const url = urlDeAutorizacao({ clientId: google.clientId, redirectUri: enderecoRetorno(req), state: dados.s, nonce: dados.n });
+    enviarJSON(res, 200, { url }, { 'Set-Cookie': cookieOAuth(cookie, 600) });
+  }
+
+  async function googleRetorno(req, res) {
+    const redirecionar = (local, cookies = []) => {
+      res.writeHead(302, { ...CABECALHOS, Location: local, 'Cache-Control': 'no-store', 'Set-Cookie': [cookieOAuth('', 0), ...cookies] });
+      res.end();
+    };
+    try {
+      if (!google) throw new ErroGoogle('nao-configurado');
+      const url = new URL(req.url, 'http://localhost');
+      if (url.searchParams.get('error')) throw new ErroGoogle('cancelado'); // a pessoa fechou ou negou no Google
+      const estado = lerEstado(lerCookie(req, COOKIE_OAUTH), google.clientSecret);
+      if (url.searchParams.get('state') !== estado.s) throw new ErroGoogle('sessao-expirada');
+      const code = url.searchParams.get('code');
+      if (!code) throw new ErroGoogle('falha-google', 'sem code');
+      const tokens = await (google.trocarCodigo || trocarCodigo)({ code, clientId: google.clientId, clientSecret: google.clientSecret, redirectUri: enderecoRetorno(req) });
+      const g = validarIdToken(tokens.id_token, { clientId: google.clientId, nonce: estado.n });
+
+      // 1) conta já ligada a este Google; 2) conta com o mesmo e-mail
+      // (verificado pelo Google): liga as duas; 3) conta nova, só com convite.
+      let usuario = await banco.buscarPorGoogle(g.sub);
+      if (!usuario) {
+        const porEmail = await banco.buscarParaLogin(g.email);
+        if (porEmail) {
+          await banco.vincularGoogle(porEmail.id, g.sub);
+          usuario = porEmail;
+        }
+      }
+      if (!usuario) {
+        if (!estado.c) throw new ErroGoogle(estado.i === 'entrar' && codigoAcesso ? 'sem-conta' : 'convite');
+        usuario = await banco.criarUsuarioGoogle(g);
+        if (!usuario) throw new ErroGoogle('falha-google', 'conflito ao criar a conta');
+      }
+      const token = novoToken();
+      await banco.criarSessao(usuario.id, hashToken(token));
+      redirecionar('/', [cookieSessao(token, { seguro: cookieSeguro })]);
+    } catch (e) {
+      if (!(e instanceof ErroGoogle)) console.error('[google]', e);
+      else if (e.codigo === 'falha-google') console.error('[google]', e.message);
+      redirecionar(`/?erro_google=${encodeURIComponent(e instanceof ErroGoogle ? e.codigo : 'falha-google')}`);
+    }
   }
 
   // ---------- Dados ----------
@@ -345,7 +420,7 @@ export function criarServidor({
       const rota = `${req.method} /${partes.join('/')}`;
 
       if (rota === 'GET /status') {
-        return enviarJSON(res, 200, { assistente: !!cliente, banco: !!banco, exigeCodigo: !!codigoAcesso });
+        return enviarJSON(res, 200, { assistente: !!cliente, banco: !!banco, exigeCodigo: !!codigoAcesso, google: !!(banco && google) });
       }
       if (rota === 'POST /agente') return await rotaAgente(req, res);
       if (partes[0] === 'agente') throw new ErroHttp(405, 'Use POST.');
@@ -356,6 +431,8 @@ export function criarServidor({
       if (rota === 'POST /conta/entrar') return await entrar(req, res);
       if (rota === 'POST /conta/sair') return await sair(req, res);
       if (rota === 'POST /conta/excluir') return await excluirConta(req, res);
+      if (rota === 'POST /conta/google/iniciar') return await googleIniciar(req, res);
+      if (rota === 'GET /conta/google/retorno') return await googleRetorno(req, res);
       if (['dados', 'lancamentos', 'dividas'].includes(partes[0]) && partes.length <= 2) return await rotaDados(req, res, partes);
       throw new ErroHttp(404, 'Rota não encontrada.');
     } catch (e) {
@@ -397,7 +474,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv
     console.warn('Aviso: DATABASE_URL não definida. Os dados ficam só no navegador de cada aparelho.');
   }
   const porta = Number(process.env.PORT) || 3100;
-  criarServidor({ cliente, banco, codigoAcesso, trustProxy: process.env.TRUST_PROXY === 'true', cookieSeguro: producao }).listen(porta, () => {
+  const google =
+    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET ? { clientId: process.env.GOOGLE_CLIENT_ID, clientSecret: process.env.GOOGLE_CLIENT_SECRET } : null;
+  criarServidor({ cliente, banco, codigoAcesso, google, trustProxy: process.env.TRUST_PROXY === 'true', cookieSeguro: producao }).listen(porta, () => {
     console.log(`Finanças rodando em http://localhost:${porta}${banco ? ' (com banco de dados)' : ''}`);
   });
 }

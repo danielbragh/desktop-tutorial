@@ -34,7 +34,7 @@ test('não deixa sair da pasta do site', async () => {
 });
 
 test('status informa que o assistente existe e pede código', async () => {
-  assert.deepEqual(await (await fetch(`${base}/api/status`)).json(), { assistente: true, banco: false, exigeCodigo: true });
+  assert.deepEqual(await (await fetch(`${base}/api/status`)).json(), { assistente: true, banco: false, exigeCodigo: true, google: false });
 });
 
 test('sem o código certo o assistente não é chamado', async () => {

@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS usuarios (
   criado_em         timestamptz NOT NULL DEFAULT now()
 );
 
+-- Login com Google (opcional): google_sub é o identificador fixo da conta
+-- Google. Quem entrou só pelo Google não tem senha (senha_hash vazio).
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS google_sub text UNIQUE;
+ALTER TABLE usuarios ALTER COLUMN senha_hash DROP NOT NULL;
+
 -- Sessões de login. Guarda só o SHA-256 do token; o token em si fica apenas
 -- no cookie do navegador. Quem ler o banco não consegue entrar na conta.
 CREATE TABLE IF NOT EXISTS sessoes (

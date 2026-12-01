@@ -172,6 +172,7 @@ function mostrarTelaConta(aviso) {
   $('#tela-conta').hidden = false;
   if (aviso) $('#conta-aviso').textContent = aviso;
   $('#campo-convite').hidden = !statusServidor?.exigeCodigo;
+  document.querySelectorAll('.google-area').forEach((g) => (g.hidden = !statusServidor?.google));
   document.querySelectorAll('dialog[open]').forEach((d) => d.close());
 }
 
@@ -214,6 +215,34 @@ async function enviarFormConta(ev, caminho) {
   await tentar(carregarConta);
 }
 
+const ERROS_GOOGLE = {
+  cancelado: 'Login com o Google cancelado.',
+  'sessao-expirada': 'O login com o Google demorou demais ou foi aberto em outra aba. Tente de novo.',
+  'sem-conta': 'Não há conta ligada a esse Google. Para criar uma, toque em "Criar conta" e informe o código de convite.',
+  convite: 'Para criar conta é preciso o código de convite.',
+  'email-nao-verificado': 'O e-mail dessa conta Google não está verificado. Verifique-o no Google ou use e-mail e senha.',
+};
+
+async function entrarComGoogle(botao) {
+  const intencao = botao.dataset.google;
+  const form = botao.closest('form');
+  const erro = form.querySelector('.erro');
+  erro.textContent = '';
+  const codigo = intencao === 'cadastro' ? form.elements.codigo?.value.trim() : undefined;
+  if (intencao === 'cadastro' && statusServidor?.exigeCodigo && !codigo) {
+    erro.textContent = 'Informe o código de convite antes de criar a conta.';
+    form.elements.codigo.focus();
+    return;
+  }
+  form.classList.add('carregando');
+  await tentar(async () => {
+    const { url } = await api('POST', 'conta/google/iniciar', { intencao, codigo });
+    localStorage.setItem(CHAVE_MODO, 'conta');
+    location.assign(url); // vai para o Google e volta logado
+  }, erro);
+  form.classList.remove('carregando');
+}
+
 async function sair() {
   if (!confirm('Sair da conta neste aparelho?')) return;
   await tentar(() => api('POST', 'conta/sair'));
@@ -226,9 +255,9 @@ async function sair() {
 }
 
 async function excluirConta() {
-  const senha = prompt('Isto apaga a sua conta e TODOS os lançamentos e dívidas dela, sem volta. Para confirmar, digite a sua senha:');
+  const senha = prompt('Isto apaga a sua conta e TODOS os lançamentos e dívidas dela, sem volta. Para confirmar, digite a sua senha (se você só entra pelo Google, digite o seu e-mail):');
   if (!senha) return;
-  const ok = await tentar(() => api('POST', 'conta/excluir', { senha }));
+  const ok = await tentar(() => api('POST', 'conta/excluir', { senha, confirmacao: senha }));
   if (!ok) return;
   try {
     localStorage.removeItem(chaveConversa());
@@ -791,6 +820,7 @@ $('#sair').addEventListener('click', sair);
 $('#excluir-conta').addEventListener('click', excluirConta);
 
 $('#form-entrar').addEventListener('submit', (e) => enviarFormConta(e, 'conta/entrar'));
+document.querySelectorAll('[data-google]').forEach((b) => b.addEventListener('click', () => entrarComGoogle(b)));
 $('#form-cadastro').addEventListener('submit', (e) => enviarFormConta(e, 'conta/cadastro'));
 document.querySelectorAll('[data-ir]').forEach((b) =>
   b.addEventListener('click', () => {
@@ -817,6 +847,10 @@ async function iniciar() {
     statusServidor = { assistente: false, offline: true };
   }
 
+  // Volta do Google com erro: /?erro_google=codigo
+  const erroGoogle = new URLSearchParams(location.search).get('erro_google');
+  if (erroGoogle) history.replaceState(null, '', location.pathname);
+
   if (statusServidor.banco) {
     modo = 'conta';
     localStorage.setItem(CHAVE_MODO, 'conta');
@@ -826,7 +860,7 @@ async function iniciar() {
       usuario = null;
     }
     if (!usuario) {
-      mostrarTelaConta();
+      mostrarTelaConta(erroGoogle ? ERROS_GOOGLE[erroGoogle] || 'Não foi possível entrar com o Google. Tente de novo.' : undefined);
       return;
     }
     if (!(await tentar(carregarConta))) mostrarTelaConta('Não foi possível carregar seus dados. Tente de novo.');

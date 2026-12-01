@@ -93,6 +93,24 @@ export function criarBanco(pool) {
       const { rows } = await pool.query('SELECT * FROM usuarios WHERE email = $1', [email]);
       return rows[0] || null;
     },
+    async buscarPorGoogle(sub) {
+      const { rows } = await pool.query('SELECT * FROM usuarios WHERE google_sub = $1', [sub]);
+      return rows[0] || null;
+    },
+    async vincularGoogle(usuarioId, sub) {
+      await pool.query('UPDATE usuarios SET google_sub = $2 WHERE id = $1 AND google_sub IS NULL', [usuarioId, sub]);
+    },
+    async criarUsuarioGoogle({ nome, email, sub }) {
+      const { rows } = await pool.query(
+        'INSERT INTO usuarios (nome, email, google_sub) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING *',
+        [nome, email, sub]
+      );
+      return paraUsuario(rows[0]) || null;
+    },
+    async buscarEmail(usuarioId) {
+      const { rows } = await pool.query('SELECT email FROM usuarios WHERE id = $1', [usuarioId]);
+      return rows[0]?.email || null;
+    },
     async buscarSenhaHash(usuarioId) {
       const { rows } = await pool.query('SELECT senha_hash FROM usuarios WHERE id = $1', [usuarioId]);
       return rows[0]?.senha_hash || null;

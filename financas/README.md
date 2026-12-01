@@ -110,6 +110,40 @@ caracteres, data inválida…), além da validação do servidor e da tela.
 Limite do projeto no plano gratuito do Neon: 1 GB de banco. Um lançamento ocupa cerca
 de 200 bytes, o que dá para milhões de lançamentos.
 
+### Entrar com o Google (opcional)
+
+Aparece "Entrar com o Google" e "Criar conta com o Google" quando o servidor
+tem `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET`.
+
+- **Criar conta** pelo Google também exige o código de convite.
+- **Entrar** pelo Google procura, nesta ordem: a conta já ligada àquela conta
+  Google; uma conta com o mesmo e-mail (verificado pelo Google), que passa a
+  aceitar os dois jeitos de entrar; se não houver nenhuma, pede para criar
+  conta com o convite.
+- Contas criadas só pelo Google não têm senha. Para excluí-las, confirma-se
+  digitando o e-mail.
+- Fluxo OpenID Connect com troca do código **no servidor**: o navegador nunca
+  vê o segredo do cliente nem os tokens do Google. O servidor confere `state`
+  (cookie assinado, válido por 10 min), `nonce`, emissor, público
+  (`aud` = o seu Client ID), validade e e-mail verificado.
+
+**Como criar o cliente no Google Cloud** (console.cloud.google.com):
+
+1. Crie ou escolha um projeto. Em **APIs e serviços → Tela de permissão
+   OAuth**, escolha **Externo**, preencha nome do app e e-mail de suporte e
+   use os escopos `openid`, `email` e `profile` (não exigem verificação do
+   Google).
+2. Enquanto o app estiver em **Teste**, só os e-mails listados em "Usuários de
+   teste" conseguem entrar. Para liberar a qualquer conta Google, clique em
+   **Publicar app**.
+3. Em **Credenciais → Criar credenciais → ID do cliente OAuth**, tipo
+   **Aplicativo da Web**. Em "URIs de redirecionamento autorizados" adicione:
+   - `https://financas-app-4q62.netlify.app/api/conta/google/retorno`
+   - `http://localhost:3100/api/conta/google/retorno` (para testar no computador)
+4. Copie o **ID do cliente** e a **Chave secreta do cliente** para as
+   variáveis `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` do Netlify e publique
+   de novo.
+
 ### Segurança das contas
 
 | Item | Como funciona |

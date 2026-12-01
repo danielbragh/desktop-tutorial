@@ -6,6 +6,7 @@
 //   DATABASE_URL       PostgreSQL do Neon (obrigatória)
 //   CODIGO_ACESSO      código de convite para criar conta (obrigatório, 8+)
 //   ANTHROPIC_API_KEY  chave da Anthropic (sem ela o assistente fica desligado)
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET  login com Google (opcional)
 import Anthropic from '@anthropic-ai/sdk';
 import { onShutdown } from '@netlify/server';
 import { criarServidor } from '../../servidor.js';
@@ -29,6 +30,10 @@ if (!cliente) console.warn('ANTHROPIC_API_KEY não definida: o assistente de IA 
 // http.Server sem listen(): o Netlify entrega os pedidos a ele.
 // IP do visitante: no Netlify Server é o req.socket.remoteAddress (não confia
 // em X-Forwarded-For, que o visitante poderia forjar).
-export default criarServidor({ cliente, banco: criarBanco(pool), codigoAcesso, cookieSeguro: true, trustProxy: false });
+// Login com Google: liga só com as duas variáveis definidas.
+const google =
+  process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET ? { clientId: process.env.GOOGLE_CLIENT_ID, clientSecret: process.env.GOOGLE_CLIENT_SECRET } : null;
+
+export default criarServidor({ cliente, banco: criarBanco(pool), codigoAcesso, google, cookieSeguro: true, trustProxy: false });
 
 export const config = { path: '/api/*' };

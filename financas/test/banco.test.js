@@ -12,6 +12,10 @@ const URL_TESTE = process.env.TESTE_DATABASE_URL;
 const pular = !URL_TESTE && 'defina TESTE_DATABASE_URL para rodar os testes com banco';
 
 let pool, servidor, base;
+const CLIENTE_GOOGLE = 'cliente-teste.apps.googleusercontent.com';
+let respostaGoogle = async () => {
+  throw new Error('sem resposta combinada');
+};
 const SENHA = 'Senha-forte-123';
 
 before(async () => {
@@ -21,7 +25,13 @@ before(async () => {
   await aplicarEsquema(pool);
   await aplicarEsquema(pool); // idempotente: rodar duas vezes não quebra
   const cliente = clienteFalso({ eventos: [{ type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } }] });
-  servidor = criarServidor({ cliente, banco: criarBanco(pool), codigoAcesso: 'convite-123', limitadorLogin: criarLimitador({ maximo: 1000 }) });
+  servidor = criarServidor({
+    cliente,
+    banco: criarBanco(pool),
+    codigoAcesso: 'convite-123',
+    limitadorLogin: criarLimitador({ maximo: 1000 }),
+    google: { clientId: CLIENTE_GOOGLE, clientSecret: 'segredo-teste', trocarCodigo: (p) => respostaGoogle(p) },
+  });
   await new Promise((r) => servidor.listen(0, r));
   base = `http://127.0.0.1:${servidor.address().port}`;
 });
@@ -32,15 +42,23 @@ after(async () => {
 
 // Navegador mínimo: guarda o cookie de sessão entre as chamadas.
 function navegador() {
-  let cookie = '';
+  const jarro = new Map();
   return async (metodo, caminho, corpo, extras = {}) => {
+    const cookie = [...jarro].map(([k, v]) => `${k}=${v}`).join('; ');
     const r = await fetch(`${base}/api/${caminho}`, {
       method: metodo,
+      redirect: 'manual',
       headers: { 'X-Financas': '1', ...(cookie ? { Cookie: cookie } : {}), ...(corpo !== undefined ? { 'Content-Type': 'application/json' } : {}), ...extras },
       body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
     });
-    const set = r.headers.get('set-cookie');
-    if (set) cookie = set.split(';')[0].endsWith('=') ? '' : set.split(';')[0];
+    for (const c of r.headers.getSetCookie()) {
+      const [par] = c.split(';');
+      const i = par.indexOf('=');
+      const nome = par.slice(0, i);
+      const valor = par.slice(i + 1);
+      if (!valor || /Max-Age=0/.test(c)) jarro.delete(nome);
+      else jarro.set(nome, valor);
+    }
     const texto = await r.text();
     let json;
     try {
@@ -48,7 +66,7 @@ function navegador() {
     } catch {
       json = texto;
     }
-    return { status: r.status, json, setCookie: set };
+    return { status: r.status, json, setCookie: r.headers.get('set-cookie'), location: r.headers.get('location'), jarro };
   };
 }
 
@@ -226,4 +244,138 @@ test('banco derrubando conexões paradas não derruba o servidor', { skip: pular
   } finally {
     console.error = original;
   }
+});
+
+// ---------- Login com Google ----------
+
+const jwt = (payload) => ['cabecalho', Buffer.from(JSON.stringify(payload)).toString('base64url'), 'assinatura'].join('.');
+
+// Faz o caminho completo: iniciar -> (Google) -> retorno. `perfil` muda o
+// id_token que o Google falso devolve; `estadoForjado` troca o state da URL.
+async function viaGoogle(b, { intencao = 'entrar', codigo, perfil = {}, estadoForjado, retornoExtra = '' } = {}) {
+  const ini = await b('POST', 'conta/google/iniciar', { intencao, codigo });
+  if (ini.status !== 200) return { ini };
+  const url = new URL(ini.json.url);
+  const state = url.searchParams.get('state');
+  const nonce = url.searchParams.get('nonce');
+  let recebido;
+  respostaGoogle = async (p) => {
+    recebido = p;
+    return {
+      id_token: jwt({
+        iss: 'https://accounts.google.com',
+        aud: CLIENTE_GOOGLE,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        nonce,
+        sub: 'google-sub-1',
+        email: 'gui@gmail.com',
+        email_verified: true,
+        name: 'Gui',
+        ...perfil,
+      }),
+    };
+  };
+  const ret = await b('GET', `conta/google/retorno?code=codigo-do-google&state=${estadoForjado ?? state}${retornoExtra}`);
+  return { ini, url, ret, recebido };
+}
+
+test('Google: status anuncia a opção e o endereço vai para o Google com state e nonce', { skip: pular }, async () => {
+  assert.equal((await navegador()('GET', 'status')).json.google, true);
+  const b = navegador();
+  const ini = await b('POST', 'conta/google/iniciar', { intencao: 'entrar' });
+  const url = new URL(ini.json.url);
+  assert.equal(url.origin + url.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(url.searchParams.get('client_id'), CLIENTE_GOOGLE);
+  assert.equal(url.searchParams.get('scope'), 'openid email profile');
+  assert.match(url.searchParams.get('redirect_uri'), /\/api\/conta\/google\/retorno$/);
+  assert.ok(url.searchParams.get('state') && url.searchParams.get('nonce'));
+  assert.match(ini.setCookie, /financas_oauth=.*HttpOnly.*SameSite=Lax/);
+});
+
+test('Google: criar conta exige o código de convite', { skip: pular }, async () => {
+  const { ini } = await viaGoogle(navegador(), { intencao: 'cadastro', codigo: 'errado' });
+  assert.equal(ini.status, 403);
+  const semConta = await viaGoogle(navegador(), { intencao: 'entrar' });
+  assert.equal(semConta.ret.location, '/?erro_google=sem-conta');
+  const { rows } = await pool.query("SELECT count(*)::int AS n FROM usuarios WHERE email = 'gui@gmail.com'");
+  assert.equal(rows[0].n, 0);
+});
+
+test('Google: cadastro com convite cria conta sem senha e já entra', { skip: pular }, async () => {
+  const b = navegador();
+  const { ret, recebido } = await viaGoogle(b, { intencao: 'cadastro', codigo: 'convite-123' });
+  assert.equal(ret.status, 302);
+  assert.equal(ret.location, '/');
+  assert.equal(recebido.code, 'codigo-do-google');
+  assert.match(recebido.redirectUri, /\/api\/conta\/google\/retorno$/);
+  assert.equal((await b('GET', 'conta')).json.usuario.email, 'gui@gmail.com');
+  assert.equal((await b('POST', 'lancamentos', lanc())).status, 201);
+  const { rows } = await pool.query("SELECT nome, google_sub, senha_hash FROM usuarios WHERE email = 'gui@gmail.com'");
+  assert.deepEqual(rows[0], { nome: 'Gui', google_sub: 'google-sub-1', senha_hash: null });
+  // e o cookie de estado é apagado na volta
+  assert.equal(ret.jarro.has('financas_oauth'), false);
+});
+
+test('Google: entrar de novo usa a mesma conta, sem duplicar', { skip: pular }, async () => {
+  const b = navegador();
+  const { ret } = await viaGoogle(b, { intencao: 'entrar', perfil: { email: 'gui@gmail.com', name: 'Outro Nome' } });
+  assert.equal(ret.location, '/');
+  assert.equal((await b('GET', 'dados')).json.lancamentos.length, 1);
+  const { rows } = await pool.query("SELECT count(*)::int AS n FROM usuarios WHERE google_sub = 'google-sub-1'");
+  assert.equal(rows[0].n, 1);
+});
+
+test('Google: conta só do Google não entra por senha', { skip: pular }, async () => {
+  assert.equal((await navegador()('POST', 'conta/entrar', { email: 'gui@gmail.com', senha: SENHA })).status, 401);
+});
+
+test('Google: mesmo e-mail de uma conta com senha liga as duas', { skip: pular }, async () => {
+  const b = navegador();
+  const { ret } = await viaGoogle(b, { intencao: 'entrar', perfil: { sub: 'google-sub-ana', email: 'Ana@Exemplo.com' } });
+  assert.equal(ret.location, '/');
+  assert.equal((await b('GET', 'conta')).json.usuario.email, 'ana@exemplo.com');
+  const { rows } = await pool.query("SELECT google_sub FROM usuarios WHERE email = 'ana@exemplo.com'");
+  assert.equal(rows[0].google_sub, 'google-sub-ana');
+  assert.equal((await navegador()('POST', 'conta/entrar', { email: 'ana@exemplo.com', senha: SENHA })).status, 200); // a senha continua valendo
+});
+
+test('Google: recusa state errado, cookie adulterado e tokens inválidos', { skip: pular }, async () => {
+  const casos = [
+    [{ estadoForjado: 'outro' }, 'sessao-expirada'],
+    [{ perfil: { aud: 'outro-app.apps.googleusercontent.com' } }, 'falha-google'],
+    [{ perfil: { iss: 'https://evil.example' } }, 'falha-google'],
+    [{ perfil: { nonce: 'repetido' } }, 'falha-google'],
+    [{ perfil: { exp: Math.floor(Date.now() / 1000) - 10 } }, 'falha-google'],
+    [{ perfil: { email_verified: false } }, 'email-nao-verificado'],
+    [{ retornoExtra: '&error=access_denied' }, 'cancelado'],
+  ];
+  const original = console.error;
+  console.error = () => {};
+  try {
+    for (const [opcoes, codigo] of casos) {
+      const { ret } = await viaGoogle(navegador(), { intencao: 'entrar', ...opcoes });
+      assert.equal(ret.location, `/?erro_google=${codigo}`, JSON.stringify(opcoes));
+      assert.equal(ret.jarro.has('financas_sessao'), false);
+    }
+    // cookie de estado adulterado para "convite aceito": a assinatura não confere
+    const b = navegador();
+    const ini = await b('POST', 'conta/google/iniciar', { intencao: 'entrar' });
+    const [corpo, assinatura] = ini.jarro.get('financas_oauth').split('.');
+    const dados = JSON.parse(Buffer.from(corpo, 'base64url').toString());
+    dados.c = true;
+    ini.jarro.set('financas_oauth', `${Buffer.from(JSON.stringify(dados)).toString('base64url')}.${assinatura}`);
+    const ret = await b('GET', `conta/google/retorno?code=x&state=${dados.s}`);
+    assert.equal(ret.location, '/?erro_google=sessao-expirada');
+  } finally {
+    console.error = original;
+  }
+});
+
+test('Google: conta sem senha é excluída confirmando o e-mail', { skip: pular }, async () => {
+  const b = navegador();
+  await viaGoogle(b, { intencao: 'entrar' });
+  assert.equal((await b('POST', 'conta/excluir', { senha: 'qualquer', confirmacao: 'outro@x.com' })).status, 403);
+  assert.equal((await b('POST', 'conta/excluir', { senha: 'gui@gmail.com', confirmacao: 'GUI@gmail.com' })).status, 200);
+  const { rows } = await pool.query("SELECT count(*)::int AS n FROM usuarios WHERE email = 'gui@gmail.com'");
+  assert.equal(rows[0].n, 0);
 });
